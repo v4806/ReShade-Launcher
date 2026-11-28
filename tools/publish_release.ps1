@@ -117,11 +117,12 @@ if ($null -eq $release) {
         draft = $true
         prerelease = $false
     } | ConvertTo-Json -Depth 4
+    $bodyBytes = [Text.Encoding]::UTF8.GetBytes($body)
     $release = Invoke-RestMethod `
         -Method Post `
         -Headers $headers `
-        -ContentType "application/json" `
-        -Body $body `
+        -ContentType "application/json; charset=utf-8" `
+        -Body $bodyBytes `
         -Uri $releaseApi
     Write-Host "Created draft release $Tag."
 } else {
@@ -131,11 +132,12 @@ if ($null -eq $release) {
         draft = $true
         prerelease = $false
     } | ConvertTo-Json -Depth 4
+    $bodyBytes = [Text.Encoding]::UTF8.GetBytes($body)
     $release = Invoke-RestMethod `
         -Method Patch `
         -Headers $headers `
-        -ContentType "application/json" `
-        -Body $body `
+        -ContentType "application/json; charset=utf-8" `
+        -Body $bodyBytes `
         -Uri "$releaseApi/$($release.id)"
     Write-Host "Reused draft release $Tag."
 }
@@ -184,11 +186,13 @@ foreach ($asset in $assets) {
     }
 }
 
-$publishBody = @{ draft = $false } | ConvertTo-Json
+$publishBody = [Text.Encoding]::UTF8.GetBytes(
+    (@{ draft = $false } | ConvertTo-Json)
+)
 $release = Invoke-RestMethod `
     -Method Patch `
     -Headers $headers `
-    -ContentType "application/json" `
+    -ContentType "application/json; charset=utf-8" `
     -Body $publishBody `
     -Uri "$releaseApi/$($release.id)"
 
