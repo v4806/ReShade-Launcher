@@ -1,4 +1,5 @@
 import json
+import os
 import zipfile
 from pathlib import Path
 
@@ -169,6 +170,18 @@ def test_build_packs_does_not_modify_source_tree(tmp_path):
         if path.is_file()
     }
     assert after == before
+
+
+def test_build_packs_are_deterministic_across_file_timestamps(tmp_path):
+    source = _source_fixture(tmp_path)
+    first_lite, first_full = build_shader_packs(source, tmp_path / "first")
+    for path in source.rglob("*"):
+        if path.is_file():
+            os.utime(path, (946684800, 946684800))
+    second_lite, second_full = build_shader_packs(source, tmp_path / "second")
+
+    assert first_lite.zip_path.read_bytes() == second_lite.zip_path.read_bytes()
+    assert first_full.zip_path.read_bytes() == second_full.zip_path.read_bytes()
 
 
 def test_cli_honors_explicit_output_paths(tmp_path, capsys):

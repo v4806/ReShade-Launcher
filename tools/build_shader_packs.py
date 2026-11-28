@@ -558,6 +558,13 @@ def _write_pack(
         sort_keys=True,
     ).encode("utf-8")
 
+    def write_entry(archive: zipfile.ZipFile, name: str, content: bytes) -> None:
+        info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.create_system = 0
+        info.external_attr = 0o100644 << 16
+        archive.writestr(info, content, compresslevel=9)
+
     temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
     try:
         with zipfile.ZipFile(
@@ -566,9 +573,9 @@ def _write_pack(
             compression=zipfile.ZIP_DEFLATED,
             compresslevel=9,
         ) as archive:
-            archive.writestr(MANIFEST_NAME, manifest_bytes)
+            write_entry(archive, MANIFEST_NAME, manifest_bytes)
             for archive_path, record in sorted(records_by_path.items()):
-                archive.write(record.path, archive_path)
+                write_entry(archive, archive_path, record.path.read_bytes())
         os.replace(temporary, destination)
     finally:
         if temporary.exists():
