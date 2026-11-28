@@ -13,6 +13,7 @@
 #include <set>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "miniz.h"
 
@@ -22,6 +23,16 @@ namespace {
 constexpr DWORD kCreateSuspended = 0x00000004;
 constexpr DWORD kCreateUnicodeEnvironment = 0x00000400;
 constexpr DWORD kCreateNoWindow = 0x08000000;
+
+std::string Utf8GenericRelative(const std::filesystem::path& path,
+                                const std::filesystem::path& root,
+                                std::error_code& ec) {
+    const auto relative = std::filesystem::relative(path, root, ec);
+    if (ec) return {};
+    std::string value = WideToUtf8(relative.wstring());
+    std::replace(value.begin(), value.end(), '\\', '/');
+    return value;
+}
 
 std::vector<DWORD> SnapshotPids() {
     std::vector<DWORD> pids;
@@ -1725,6 +1736,27 @@ Json ReadPackManifest(const std::filesystem::path& pack_path) {
     return manifest;
 }
 
+bool IsShaderPackManifest(const Json& manifest) {
+    return manifest.is_object() && manifest.contains("files") &&
+           manifest["files"].is_array();
+}
+
+Json ReadShaderManifest(const AppData& app, ShaderPackManager::Mode mode) {
+    const wchar_t* sidecar =
+        mode == ShaderPackManager::Mode::Lite
+            ? L"shader-packs/lite-manifest.json"
+            : L"shader-packs/full-manifest.json";
+    if (const auto manifest = ReadJson(app.resource_path(sidecar));
+        manifest && IsShaderPackManifest(*manifest)) {
+        return *manifest;
+    }
+    const auto pack_path =
+        mode == ShaderPackManager::Mode::Lite
+            ? app.resource_path(L"shader-packs/lite.zip")
+            : FullShaderPackPath();
+    return ReadPackManifest(pack_path);
+}
+
 void AddManifestHashes(
     const Json& manifest,
     std::unordered_map<std::string, std::string>* hashes) {
@@ -1741,6 +1773,175 @@ void AddManifestHashes(
         (*hashes)[ToLower(item["path"].get<std::string>())] =
             ToLower(item["sha256"].get<std::string>());
     }
+}
+
+void AddManifestPaths(const Json& manifest,
+                      std::unordered_set<std::string>* paths) {
+    if (!paths || !IsShaderPackManifest(manifest)) return;
+    for (const auto& item : manifest["files"]) {
+        if (item.is_object() && item.contains("path") &&
+            item["path"].is_string()) {
+            paths->insert(ToLower(item["path"].get<std::string>()));
+        }
+    }
+}
+
+bool RemoveKnownManagedShaderExtras(const AppData& app,
+                                    ShaderPackManager::Mode mode,
+                                    std::string* error) {
+    const auto active = app.reshade_dir() / L"reshade_shaders";
+    if (!DirectoryExists(active)) return true;
+
+    const auto target_manifest = ReadShaderManifest(app, mode);
+    if (!IsShaderPackManifest(target_manifest)) {
+        if (error) *error = "Cannot read the active shader pack manifest";
+        return false;
+    }
+
+    std::unordered_set<std::string> target_paths;
+    AddManifestPaths(target_manifest, &target_paths);
+
+    std::unordered_map<std::string, std::string> managed_hashes;
+    AddManifestHashes(
+        ReadJson(app.custom_data_dir() / L"shader_pack_manifest.json")
+            .value_or(Json::object()),
+        &managed_hashes);
+    AddManifestHashes(ReadShaderManifest(app, ShaderPackManager::Mode::Lite),
+                      &managed_hashes);
+    AddManifestHashes(ReadShaderManifest(app, ShaderPackManager::Mode::Full),
+                      &managed_hashes);
+
+    std::error_code ec;
+    for (auto it = std::filesystem::recursive_directory_iterator(
+             active, std::filesystem::directory_options::skip_permission_denied,
+             ec);
+         !ec && it != std::filesystem::recursive_directory_iterator();
+         it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        const auto relative = Utf8GenericRelative(it->path(), active, ec);
+        if (ec) break;
+        const auto key = ToLower(relative);
+        if (target_paths.contains(key)) continue;
+        const auto hash_it = managed_hashes.find(key);
+        if (hash_it == managed_hashes.end()) continue;
+        if (ToLower(Sha256File(it->path())) != hash_it->second) continue;
+        std::filesystem::remove(it->path(), ec);
+        if (ec) break;
+    }
+    if (ec) {
+        if (error) *error = "Cannot remove stale managed shader files";
+        return false;
+    }
+    return true;
+}
+
+bool MirrorDirectoryContents(const std::filesystem::path& source,
+                             const std::filesystem::path& destination,
+                             std::string* error) {
+    if (!DirectoryExists(source)) {
+        if (error) *error = "Shader source directory is missing";
+        return false;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(destination, ec);
+    if (ec) {
+        if (error) {
+            *error = "Cannot create shader destination directory: " +
+                     WideToUtf8(destination.wstring()) + " (" +
+                     ec.message() + ")";
+        }
+        return false;
+    }
+
+    std::unordered_set<std::string> source_files;
+    std::filesystem::path failed_source;
+    std::filesystem::path failed_target;
+    std::string failed_relative;
+    for (auto it = std::filesystem::recursive_directory_iterator(
+             source, std::filesystem::directory_options::skip_permission_denied,
+             ec);
+         !ec && it != std::filesystem::recursive_directory_iterator();
+         it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        const auto relative = Utf8GenericRelative(it->path(), source, ec);
+        if (ec || relative.empty()) break;
+        failed_source = it->path();
+        failed_relative = relative;
+        const auto target =
+            destination / std::filesystem::path(Utf8ToWide(relative));
+        failed_target = target;
+        std::filesystem::create_directories(target.parent_path(), ec);
+        if (ec) break;
+        std::filesystem::copy_file(
+            it->path(), target,
+            std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec) break;
+        source_files.insert(ToLower(relative));
+    }
+    if (ec) {
+        if (error) {
+            *error = "Cannot copy shader directory contents: " +
+                     WideToUtf8(failed_source.wstring()) + " -> " +
+                     WideToUtf8(failed_target.wstring()) +
+                     (failed_relative.empty()
+                          ? ""
+                          : " [" + failed_relative + "]") +
+                     " (" + ec.message() + ")";
+        }
+        return false;
+    }
+
+    std::vector<std::filesystem::path> extra_files;
+    std::vector<std::filesystem::path> directories;
+    for (auto it = std::filesystem::recursive_directory_iterator(
+             destination,
+             std::filesystem::directory_options::skip_permission_denied, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator();
+         it.increment(ec)) {
+        if (it->is_directory(ec)) {
+            directories.push_back(it->path());
+            continue;
+        }
+        if (!it->is_regular_file(ec)) continue;
+        const auto relative =
+            Utf8GenericRelative(it->path(), destination, ec);
+        if (ec || relative.empty()) break;
+        if (!source_files.contains(ToLower(relative))) {
+            extra_files.push_back(it->path());
+        }
+    }
+    if (ec) {
+        if (error) {
+            *error = "Cannot inspect shader destination directory: " +
+                     WideToUtf8(destination.wstring()) + " (" +
+                     ec.message() + ")";
+        }
+        return false;
+    }
+    for (const auto& path : extra_files) {
+        std::filesystem::remove(path, ec);
+        if (ec) {
+            if (error) {
+                *error = "Cannot remove stale shader file: " +
+                         WideToUtf8(path.wstring()) + " (" +
+                         ec.message() + ")";
+            }
+            return false;
+        }
+    }
+
+    std::sort(directories.begin(), directories.end(),
+              [](const auto& left, const auto& right) {
+                  return left.native().size() > right.native().size();
+              });
+    for (const auto& directory : directories) {
+        std::error_code remove_ec;
+        if (std::filesystem::is_empty(directory, remove_ec) && !remove_ec) {
+            std::filesystem::remove(directory, remove_ec);
+        }
+    }
+    return true;
 }
 
 void RestoreOptionalText(const std::filesystem::path& path,
@@ -1790,21 +1991,49 @@ bool ShaderPackManager::Recover() {
         };
         if (file_count == 0) {
             std::string error;
-            return SetMode(Mode::Lite, true, &error);
+            if (!SetMode(Mode::Lite, true, &error)) {
+                state_error_ = error;
+                return false;
+            }
+            return true;
+        }
+        if (file_count <= 200) {
+            std::string error;
+            if (!SetMode(Mode::Lite, true, &error)) {
+                state_error_ = error;
+                return false;
+            }
+            return true;
         }
         return WriteJsonAtomic(state_path, initial);
     }
-    if (!state->value("transaction", false)) return true;
+    if (!state->value("transaction", false)) {
+        if (const auto mode = CurrentMode(); mode != Mode::Unknown) {
+            std::string error;
+            if (!RemoveKnownManagedShaderExtras(app_, mode, &error)) {
+                state_error_ = error;
+                return false;
+            }
+        }
+        return true;
+    }
     const auto active = app_.reshade_dir() / L"reshade_shaders";
     const auto backup = app_.reshade_dir() / L"reshade_shaders.rollback";
     const auto staging = app_.reshade_dir() / L"reshade_shaders.stage";
     std::error_code ec;
     if (DirectoryExists(backup)) {
-        std::filesystem::remove_all(active, ec);
-        ec.clear();
-        std::filesystem::rename(backup, active, ec);
+        std::string mirror_error;
+        if (!MirrorDirectoryContents(backup, active, &mirror_error)) {
+            state_error_ = mirror_error;
+            return false;
+        }
+        std::filesystem::remove_all(backup, ec);
     } else if (!DirectoryExists(active) && DirectoryExists(staging)) {
-        std::filesystem::rename(staging, active, ec);
+        std::string mirror_error;
+        if (!MirrorDirectoryContents(staging, active, &mirror_error)) {
+            state_error_ = mirror_error;
+            return false;
+        }
     }
     Json recovered = *state;
     recovered["transaction"] = false;
@@ -1814,7 +2043,7 @@ bool ShaderPackManager::Recover() {
     return DirectoryExists(active);
 }
 
-bool ShaderPackManager::SetMode(Mode mode, bool replace_custom, std::string* error,
+bool ShaderPackManager::SetMode(Mode mode, bool keep_custom, std::string* error,
                                 std::function<void(int)> progress) {
     if (mode == Mode::Unknown) {
         if (error) *error = "Unknown shader mode";
@@ -1902,34 +2131,41 @@ bool ShaderPackManager::SetMode(Mode mode, bool replace_custom, std::string* err
         return false;
     }
 
-    if (!replace_custom && DirectoryExists(active)) {
-        std::unordered_map<std::string, std::string> current_hashes;
+    if (keep_custom && DirectoryExists(active)) {
+        std::unordered_map<std::string, std::string> managed_hashes;
         if (const auto current =
                 ReadJson(app_.custom_data_dir() / L"shader_pack_manifest.json")) {
-            AddManifestHashes(*current, &current_hashes);
+            AddManifestHashes(*current, &managed_hashes);
         }
-        if (mode == Mode::Lite) {
-            AddManifestHashes(ReadPackManifest(FullShaderPackPath()),
-                              &current_hashes);
-        }
+        AddManifestHashes(ReadShaderManifest(app_, Mode::Lite),
+                          &managed_hashes);
+        AddManifestHashes(ReadShaderManifest(app_, Mode::Full),
+                          &managed_hashes);
+        AddManifestHashes(pack_manifest, &managed_hashes);
+        ec.clear();
         for (auto it = std::filesystem::recursive_directory_iterator(
                  active, std::filesystem::directory_options::skip_permission_denied, ec);
              !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
             if (!it->is_regular_file(ec)) continue;
             const auto relative =
-                std::filesystem::relative(it->path(), active, ec).generic_string();
-            if (ec || relative.empty() || FileExists(staging / Utf8ToWide(relative))) continue;
-            bool preserve = true;
-            const auto hash_it = current_hashes.find(ToLower(relative));
-            if (hash_it != current_hashes.end()) {
-                preserve = ToLower(Sha256File(it->path())) != hash_it->second;
-            }
-            if (!preserve) continue;
+                Utf8GenericRelative(it->path(), active, ec);
+            if (ec || relative.empty()) continue;
+            const auto active_hash = ToLower(Sha256File(it->path()));
+            const auto hash_it = managed_hashes.find(ToLower(relative));
+            const bool unmodified_managed =
+                hash_it != managed_hashes.end() &&
+                active_hash == hash_it->second;
+            if (unmodified_managed) continue;
             const auto destination = staging / Utf8ToWide(relative);
             std::filesystem::create_directories(destination.parent_path(), ec);
             std::filesystem::copy_file(it->path(), destination,
                                        std::filesystem::copy_options::overwrite_existing,
                                        ec);
+        }
+        if (ec) {
+            std::filesystem::remove_all(staging, ec);
+            if (error) *error = "Cannot preserve custom shader files";
+            return false;
         }
     }
     const auto state_path = app_.custom_data_dir() / L"shader_pack_state.json";
@@ -1937,9 +2173,10 @@ bool ShaderPackManager::SetMode(Mode mode, bool replace_custom, std::string* err
         app_.custom_data_dir() / L"shader_pack_manifest.json";
     const auto previous_state = ReadUtf8(state_path);
     const auto previous_manifest = ReadUtf8(manifest_path);
+    const bool had_active = DirectoryExists(active);
     Json transaction_state = ReadJson(state_path).value_or(Json::object());
     transaction_state["transaction"] = true;
-    transaction_state["backup_active"] = DirectoryExists(active);
+    transaction_state["backup_active"] = had_active;
     if (!WriteJsonAtomic(state_path, transaction_state)) {
         std::filesystem::remove_all(staging, ec);
         if (error) *error = "Cannot write shader transaction state";
@@ -1947,26 +2184,46 @@ bool ShaderPackManager::SetMode(Mode mode, bool replace_custom, std::string* err
     }
 
     std::filesystem::remove_all(rollback, ec);
-    if (DirectoryExists(active)) {
-        std::filesystem::rename(active, rollback, ec);
-        if (ec) {
+    if (had_active) {
+        std::string backup_error;
+        if (!MirrorDirectoryContents(active, rollback, &backup_error)) {
+            std::filesystem::remove_all(rollback, ec);
             std::filesystem::remove_all(staging, ec);
             RestoreOptionalText(state_path, previous_state);
-            if (error) *error = "Cannot move current shader directory";
+            if (error) {
+                *error = backup_error.empty()
+                             ? "Cannot back up current shader directory"
+                             : backup_error;
+            }
             return false;
         }
     }
-    std::filesystem::rename(staging, active, ec);
-    if (ec) {
+    std::string activation_error;
+    if (!MirrorDirectoryContents(staging, active, &activation_error)) {
         std::error_code rollback_error;
-        std::filesystem::remove_all(active, rollback_error);
-        if (DirectoryExists(rollback)) {
-            std::filesystem::rename(rollback, active, rollback_error);
+        bool restored = true;
+        if (had_active && DirectoryExists(rollback)) {
+            std::string restore_error;
+            if (!MirrorDirectoryContents(rollback, active, &restore_error)) {
+                restored = false;
+                rollback_error = std::make_error_code(
+                    std::errc::io_error);
+            }
+        } else {
+            std::filesystem::remove_all(active, rollback_error);
+            if (rollback_error) restored = false;
+        }
+        if (restored) {
+            std::filesystem::remove_all(rollback, rollback_error);
+            std::filesystem::remove_all(staging, rollback_error);
         }
         RestoreOptionalText(state_path, previous_state);
         if (error) {
-            *error = rollback_error ? "Cannot activate or restore shader pack"
-                                    : "Cannot activate shader pack";
+            *error = rollback_error
+                         ? "Cannot activate or restore shader pack"
+                         : (activation_error.empty()
+                                ? "Cannot activate shader pack"
+                                : activation_error);
         }
         return false;
     }
@@ -1986,10 +2243,21 @@ bool ShaderPackManager::SetMode(Mode mode, bool replace_custom, std::string* err
     };
     auto rollback_activation = [&]() {
         std::error_code rollback_error;
-        std::filesystem::remove_all(active, rollback_error);
-        rollback_error.clear();
-        if (DirectoryExists(rollback)) {
-            std::filesystem::rename(rollback, active, rollback_error);
+        bool restored = true;
+        if (had_active && DirectoryExists(rollback)) {
+            std::string restore_error;
+            if (!MirrorDirectoryContents(rollback, active, &restore_error)) {
+                restored = false;
+                rollback_error = std::make_error_code(
+                    std::errc::io_error);
+            }
+        } else {
+            std::filesystem::remove_all(active, rollback_error);
+            if (rollback_error) restored = false;
+        }
+        if (restored) {
+            std::filesystem::remove_all(rollback, rollback_error);
+            std::filesystem::remove_all(staging, rollback_error);
         }
         RestoreOptionalText(manifest_path, previous_manifest);
         RestoreOptionalText(state_path, previous_state);
@@ -2012,6 +2280,7 @@ bool ShaderPackManager::SetMode(Mode mode, bool replace_custom, std::string* err
         return false;
     }
     std::filesystem::remove_all(rollback, ec);
+    std::filesystem::remove_all(staging, ec);
     if (progress) progress(100);
     return true;
 }

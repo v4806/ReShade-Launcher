@@ -178,6 +178,44 @@ function Expand-ZipEntries {
     }
 }
 
+function Export-ZipEntry {
+    param(
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][string]$EntryName,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+
+    $archive = [IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        $entry = $archive.GetEntry($EntryName)
+        if (-not $entry) {
+            throw "ZIP entry '$EntryName' was not found in $ZipPath"
+        }
+        New-Item -ItemType Directory -Path (Split-Path -Parent $Destination) -Force | Out-Null
+        $source = $entry.Open()
+        try {
+            $target = [IO.File]::Open(
+                $Destination,
+                [IO.FileMode]::Create,
+                [IO.FileAccess]::Write,
+                [IO.FileShare]::None
+            )
+            try {
+                $source.CopyTo($target)
+            }
+            finally {
+                $target.Dispose()
+            }
+        }
+        finally {
+            $source.Dispose()
+        }
+    }
+    finally {
+        $archive.Dispose()
+    }
+}
+
 function New-ZipFromDirectory {
     param(
         [Parameter(Mandatory = $true)][string]$Destination,
@@ -506,6 +544,18 @@ foreach ($shaderPackName in @("lite.zip", "full.zip")) {
     if ((Get-Item -LiteralPath $shaderPackPath).Length -eq 0) {
         throw "Shader pack is empty: $shaderPackPath"
     }
+}
+
+foreach ($manifestName in @("lite-manifest.json", "full-manifest.json")) {
+    $packName = if ($manifestName -eq "lite-manifest.json") { "lite.zip" } else { "full.zip" }
+    Export-ZipEntry `
+        -ZipPath (Join-Path $shaderBuildDir $packName) `
+        -EntryName "pack.json" `
+        -Destination (Join-Path $shaderBuildDir $manifestName)
+    Copy-Item `
+        -LiteralPath (Join-Path $shaderBuildDir $manifestName) `
+        -Destination (Join-Path $shaderPackDir $manifestName) `
+        -Force
 }
 
 Copy-Item `

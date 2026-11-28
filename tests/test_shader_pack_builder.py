@@ -28,12 +28,20 @@ def _source_fixture(root: Path) -> Path:
         source / "ReShade.ini",
         "[GENERAL]\n"
         "EffectSearchPaths=reshade_shaders/Shaders;custom_effects\n"
-        "TextureSearchPaths=reshade_shaders/Textures;custom_textures\n",
+            "TextureSearchPaths=reshade_shaders/Textures;custom_textures\n"
+            'PreprocessorDefinitions=COMMON_INCLUDE="A/common.fxh",'
+            'CONDITIONAL_EFFECT="Conditional.fx"\n',
     )
     _write(
         source / "Presets" / "one.ini",
         "Techniques=Main@A/Main.fx,Ignored@A/Ignored.fx\n"
-        "TechniqueSorting=Sorted@B/Sorted.fx\n",
+        "TechniqueSorting=Sorted@B/Sorted.fx\n"
+        "\n"
+        "[A/Main.fx]\n"
+        'PreprocessorDefinitions=PRESET_TEXTURE="preset.png"\n'
+        "\n"
+        "[SectionOnly.fx]\n"
+        "Enabled=1\n",
     )
     _write(
         source / "Presets" / "two.ini",
@@ -45,13 +53,60 @@ def _source_fixture(root: Path) -> Path:
         source / "reshade_shaders" / "Shaders" / "A" / "Main.fx",
         '// #include "ignored.fxh"\n'
         '/* #include "also-ignored.fxh" */\n'
-        '#include ".\\common.fxh"\n'
+            "#include COMMON_INCLUDE\n"
+            '#include "Child.fx"\n'
         '#include <search_only.fxh>\n'
+            "#if exists CONDITIONAL_EFFECT\n"
+            "#endif\n"
+        '#define MACRO_TEXTURE_FILE "macro.png"\n'
+        '#define MACRO_TEXTURE_PREFIX "macro-dir/"\n'
+            'const char* TextReference = "TextReference.fx";\n'
         'texture Local < source = "local.png"; > { Width = 1; Height = 1; };\n'
-        'texture Shared < source = "shared/dup.png"; > { Width = 1; Height = 1; };\n',
+        'texture Shared < source = "shared/dup.png"; > { Width = 1; Height = 1; };\n'
+        "texture Macro <\n"
+        "    source =\n"
+        "    MACRO_TEXTURE_FILE;\n"
+        "> { Width = 1; Height = 1; };\n"
+        'texture PrefixFallback < source = MACRO_TEXTURE_PREFIX CUSTOM_TEXTURE_NAME; >'
+        ' { Width = 1; Height = 1; };\n'
+        'texture PresetTexture < source = PRESET_TEXTURE; > { Width = 1; Height = 1; };\n',
     )
-    _write(source / "reshade_shaders" / "Shaders" / "A" / "common.fxh", "// shared name A\n")
+    _write(
+        source / "reshade_shaders" / "Shaders" / "A" / "common.fxh",
+        '#define HEADER_TEXTURE_FILE "header.png"\n'
+        "#define DEFINE_TEXTURE(tname, src) texture tname < source = src; >\n"
+        "texture Header < source = HEADER_TEXTURE_FILE; > "
+        "{ Width = 1; Height = 1; };\n",
+    )
+    _write(
+        source / "reshade_shaders" / "Shaders" / "A" / "Child.fx",
+        '#include "Grandchild.fxh"\n'
+        '#include "../A/Main.fx"\n'
+        'texture ChildTexture < source = "child.png"; > '
+        "{ Width = 1; Height = 1; };\n",
+    )
+    _write(
+        source / "reshade_shaders" / "Shaders" / "A" / "Grandchild.fxh",
+        'texture GrandchildTexture < source = "grandchild.png"; > '
+        "{ Width = 1; Height = 1; };\n",
+    )
+    _write(
+        source / "reshade_shaders" / "Shaders" / "TextReference.fx",
+        '#include "TextReference.fxh"\n',
+    )
+    _write(
+        source / "reshade_shaders" / "Shaders" / "TextReference.fxh",
+        "// shader-to-shader reference fallback\n",
+    )
+    _write(
+        source / "reshade_shaders" / "Shaders" / "Conditional.fx",
+        "// referenced by an existence check\n",
+    )
     _write(source / "reshade_shaders" / "Shaders" / "A" / "Ignored.fx", "// referenced by Techniques\n")
+    _write(
+        source / "reshade_shaders" / "Shaders" / "SectionOnly.fx",
+        "// referenced by a per-effect preset section\n",
+    )
     _write(source / "reshade_shaders" / "Shaders" / "A" / "ignored.fxh", "ignored\n")
     _write(source / "reshade_shaders" / "Shaders" / "A" / "also-ignored.fxh", "ignored\n")
     _write(
@@ -71,6 +126,14 @@ def _source_fixture(root: Path) -> Path:
     _write(source / "reshade_shaders" / "Textures" / "A" / "local.png", b"A-local")
     _write(source / "reshade_shaders" / "Textures" / "B" / "local.png", b"B-local")
     _write(source / "reshade_shaders" / "Textures" / "local.png", b"root-local")
+    _write(source / "reshade_shaders" / "Textures" / "macro.png", b"macro")
+    _write(source / "reshade_shaders" / "Textures" / "header.png", b"header")
+    _write(source / "reshade_shaders" / "Textures" / "preset.png", b"preset")
+    _write(source / "reshade_shaders" / "Textures" / "child.png", b"child")
+    _write(source / "reshade_shaders" / "Textures" / "grandchild.png", b"grandchild")
+    _write(source / "reshade_shaders" / "Textures" / "macro-dir" / "one.png", b"one")
+    _write(source / "reshade_shaders" / "Textures" / "macro-dir" / "two.png", b"two")
+    _write(source / "reshade_shaders" / "Textures" / "macro-dir" / "notes.txt", b"ignore")
     _write(source / "reshade_shaders" / "Textures" / "Unused.png", b"unused")
     _write(source / "reshade_shaders" / "Textures" / "shared" / "dup.png", b"shared")
     _write(source / "reshade_shaders" / "full.zip", b"full archive")
@@ -78,12 +141,17 @@ def _source_fixture(root: Path) -> Path:
     return source
 
 
-def test_extract_effect_references_uses_both_preset_keys(tmp_path):
+def test_extract_effect_references_uses_values_and_sections(tmp_path):
     source = _source_fixture(tmp_path)
 
     references = extract_effect_references(source / "Presets")
 
-    assert references == {"A/Main.fx", "A/Ignored.fx", "B/Sorted.fx"}
+    assert references == {
+        "A/Main.fx",
+        "A/Ignored.fx",
+        "B/Sorted.fx",
+        "SectionOnly.fx",
+    }
 
 
 def test_comment_stripping_preserves_only_active_include_syntax():
@@ -122,7 +190,13 @@ def test_build_packs_resolves_relative_search_and_duplicate_names(tmp_path):
 
     assert "Shaders/A/Main.fx" in names
     assert "Shaders/A/Ignored.fx" in names
+    assert "Shaders/SectionOnly.fx" in names
     assert "Shaders/A/common.fxh" in names
+    assert "Shaders/A/Child.fx" in names
+    assert "Shaders/A/Grandchild.fxh" in names
+    assert "Shaders/TextReference.fx" in names
+    assert "Shaders/TextReference.fxh" in names
+    assert "Shaders/Conditional.fx" in names
     assert "Shaders/B/common.fxh" in names
     assert "Shaders/B/Sorted.fx" in names
     assert "Shaders/Nested/nested_only.fxh" in names
@@ -132,6 +206,14 @@ def test_build_packs_resolves_relative_search_and_duplicate_names(tmp_path):
     assert "Shaders/Unused.fx" not in names
     assert "Textures/A/local.png" in names
     assert "Textures/B/local.png" in names
+    assert "Textures/macro.png" in names
+    assert "Textures/header.png" in names
+    assert "Textures/preset.png" in names
+    assert "Textures/child.png" in names
+    assert "Textures/grandchild.png" in names
+    assert "Textures/macro-dir/one.png" in names
+    assert "Textures/macro-dir/two.png" in names
+    assert "Textures/macro-dir/notes.txt" not in names
     assert "Textures/local.png" not in names
     assert "Textures/shared/dup.png" in names
     assert "Textures/Unused.png" not in names
@@ -232,4 +314,16 @@ def test_rejects_absolute_texture_source(tmp_path):
     )
 
     with pytest.raises(ShaderPackError, match="Absolute path"):
+        build_shader_packs(source, tmp_path / "out")
+
+
+def test_rejects_missing_macro_texture_source(tmp_path):
+    source = _source_fixture(tmp_path)
+    _write(
+        source / "reshade_shaders" / "Shaders" / "A" / "Main.fx",
+        '#define MISSING_TEXTURE "missing.png"\n'
+        "texture Missing < source = MISSING_TEXTURE; >\n",
+    )
+
+    with pytest.raises(ShaderPackError, match="Texture not found: missing.png"):
         build_shader_packs(source, tmp_path / "out")

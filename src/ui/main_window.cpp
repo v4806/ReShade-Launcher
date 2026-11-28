@@ -129,6 +129,11 @@ std::wstring LocalizedShaderError(const Translation& translation,
         return translation.GetW("cxx.shader.error.extract_failed",
                                 L"Shader pack extraction failed");
     }
+    if (error == "Cannot preserve custom shader files") {
+        return translation.GetW(
+            "cxx.shader.error.preserve_failed",
+            L"Cannot preserve custom shaders and textures");
+    }
     if (error == "Cannot move current shader directory") {
         return translation.GetW("cxx.shader.error.move_failed",
                                 L"Cannot move current shader directory");
@@ -3207,52 +3212,66 @@ void MainWindow::ToggleShaderMode() {
              (current == ShaderPackManager::Mode::Full ? "full" : "lite"));
     const std::wstring title =
         translation_.GetW("cxx.shader.title", L"Shader mode");
-    if (current == ShaderPackManager::Mode::Full) {
-        if (!Confirm(hwnd_, title,
-                     translation_.GetW(
-                         "shader.confirm_lite",
-                         L"Switch to lite shaders and keep only preset-used files?"))) {
-            return;
-        }
-        SetStatus(translation_.Get("shader.lite_running", "Pruning shaders..."));
-        std::string error;
-        if (!shaders_.SetMode(ShaderPackManager::Mode::Lite, false, &error)) {
-            const auto message = LocalizedShaderError(translation_, error);
-            DebugLog("Lite shader switch failed: " + error);
-            SetStatus(WideToUtf8(message));
-            ShowError(hwnd_, title, message);
-        } else {
-            shader_mode_ = ShaderPackManager::Mode::Lite;
-            DebugLog("Lite shaders activated");
-            SetStatus(translation_.Get("shader.switch.lite", "Lite shaders"));
-        }
+    const auto target = current == ShaderPackManager::Mode::Full
+                            ? ShaderPackManager::Mode::Lite
+                            : ShaderPackManager::Mode::Full;
+    std::wstring message =
+        target == ShaderPackManager::Mode::Lite
+            ? translation_.GetW(
+                  "shader.confirm_lite",
+                  L"Switch to lite shaders? Only files used by all presets will be installed.")
+            : translation_.GetW(
+                  "shader.confirm_full",
+                  L"Switch to full shaders? The full pack will be downloaded if needed.");
+    message += L"\n\n";
+    message += translation_.GetW(
+        "cxx.shader.confirm",
+        L"How should custom shaders and textures be handled?\n\n"
+        L"Keep: preserve custom or modified files.\n"
+        L"Built-in only: remove custom files.\n"
+        L"Cancel: keep the current shader mode.");
+    const int choice = ShowChoiceDialog(
+        hwnd_, title, message,
+        translation_.GetW("cxx.shader.keep_custom", L"Keep custom files"),
+        translation_.GetW("cxx.shader.discard_custom",
+                          L"Built-in files only"),
+        translation_.GetW("dialog.cancel", L"Cancel"));
+    if (choice != 1001 && choice != 1002) return;
+    const bool keep_custom = choice == 1001;
+
+    if (target == ShaderPackManager::Mode::Full &&
+        !EnsureFullShaderPack(hwnd_, app_, translation_, false)) {
+        return;
+    }
+
+    SetStatus(translation_.Get(
+        target == ShaderPackManager::Mode::Lite ? "shader.lite_running"
+                                                : "shader.full_running",
+        target == ShaderPackManager::Mode::Lite ? "Pruning shaders..."
+                                                : "Deploying full shaders..."));
+    std::string error;
+    if (!shaders_.SetMode(target, keep_custom, &error)) {
+        const auto error_message =
+            error.empty()
+                ? translation_.GetW("cxx.shader.activate_failed",
+                                    L"Shader pack could not be activated.")
+                : LocalizedShaderError(translation_, error);
+        DebugLog(std::string(target == ShaderPackManager::Mode::Lite
+                                 ? "Lite shader switch failed: "
+                                 : "Full shader switch failed: ") +
+                 error);
+        SetStatus(WideToUtf8(error_message));
+        ShowError(hwnd_, title, error_message);
     } else {
-        if (!Confirm(
-                hwnd_, title,
-                translation_.GetW(
-                    "shader.confirm_full",
-                    L"Switch to full shaders? The full pack will be downloaded if needed."))) {
-            return;
-        }
-        if (EnsureFullShaderPack(hwnd_, app_, translation_, false)) {
-            std::string error;
-            SetStatus(translation_.Get("shader.full_running", "Deploying full shaders..."));
-            if (!shaders_.SetMode(ShaderPackManager::Mode::Full, false, &error)) {
-                const auto message =
-                    error.empty()
-                        ? translation_.GetW("cxx.shader.activate_failed",
-                                            L"Full shader pack could not be activated.")
-                        : LocalizedShaderError(translation_, error);
-                SetStatus(WideToUtf8(message));
-                DebugLog("Full shader switch failed: " + error);
-                ShowError(hwnd_, title, message);
-            } else {
-                shader_mode_ = ShaderPackManager::Mode::Full;
-                DebugLog("Full shaders activated");
-                SetStatus(translation_.Get("shader.full_done",
-                                           "Full shaders deployed"));
-            }
-        }
+        shader_mode_ = target;
+        DebugLog(std::string(target == ShaderPackManager::Mode::Lite
+                                 ? "Lite shaders activated"
+                                 : "Full shaders activated"));
+        SetStatus(translation_.Get(
+            target == ShaderPackManager::Mode::Lite ? "shader.switch.lite"
+                                                    : "shader.full_done",
+            target == ShaderPackManager::Mode::Lite ? "Lite shaders"
+                                                    : "Full shaders deployed"));
     }
     InvalidateRect(hwnd_, nullptr, FALSE);
 }

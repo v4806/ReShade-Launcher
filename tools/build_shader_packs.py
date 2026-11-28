@@ -21,7 +21,15 @@ SCHEMA_VERSION = 1
 MANIFEST_NAME = "pack.json"
 
 _INCLUDE_RE = re.compile(
-    r'^\s*#\s*include\s*(?:"([^"]+)"|<([^>]+)>)',
+    r"^\s*#\s*include\s*(?P<expression>.+?)\s*$",
+    re.IGNORECASE,
+)
+_SHADER_FILE_LITERAL_RE = re.compile(
+    r'"(?P<value>(?:\\.|[^"\\])+\.(?:fx|fxh|hlsl))"',
+    re.IGNORECASE,
+)
+_SHADER_EXISTS_RE = re.compile(
+    r"^\s*#\s*if\s+exists\s+(?P<expression>.+?)\s*$",
     re.IGNORECASE,
 )
 _TEXTURE_DECL_RE = re.compile(
@@ -29,13 +37,33 @@ _TEXTURE_DECL_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _TEXTURE_SOURCE_RE = re.compile(
-    r'\bsource\s*=\s*"((?:\\.|[^"])*)"',
+    r"\bsource\s*=\s*(?P<expression>.*?);",
+    re.IGNORECASE | re.DOTALL,
+)
+_DEFINE_RE = re.compile(
+    r"^\s*#\s*define\s+(?P<name>[A-Za-z_]\w*)(?P<space>[ \t]*)(?P<body>.*)$",
     re.IGNORECASE,
 )
+_STRING_LITERAL_RE = re.compile(r'"(?P<value>(?:\\.|[^"\\])*)"')
+_IDENTIFIER_RE = re.compile(r"\b[A-Za-z_]\w*\b")
 _SEARCH_PATH_RE = re.compile(
     r"^\s*(EffectSearchPaths|TextureSearchPaths)\s*=\s*(.*?)\s*$",
     re.IGNORECASE,
 )
+_TEXTURE_EXTENSIONS = {
+    ".bmp",
+    ".cube",
+    ".dds",
+    ".dib",
+    ".exr",
+    ".hdr",
+    ".jpeg",
+    ".jpg",
+    ".ktx",
+    ".png",
+    ".tga",
+}
+_SHADER_EXTENSIONS = {".fx", ".fxh", ".hlsl"}
 
 
 class ShaderPackError(ValueError):
@@ -134,6 +162,221 @@ def _strip_comments(text: str) -> str:
     return "".join(result)
 
 
+def _logical_lines(text: str) -> list[str]:
+    lines: list[str] = []
+    pending: list[str] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.rstrip()
+        continued = stripped.endswith("\\")
+        if continued:
+            stripped = stripped[:-1]
+        pending.append(stripped)
+        if continued:
+            continue
+        lines.append(" ".join(part.strip() for part in pending).strip())
+        pending.clear()
+    if pending:
+        lines.append(" ".join(part.strip() for part in pending).strip())
+    return lines
+
+
+def _mask_string_literals(text: str) -> str:
+    masked = list(text)
+    for match in _STRING_LITERAL_RE.finditer(text):
+        for index in range(match.start(), match.end()):
+            masked[index] = " "
+    return "".join(masked)
+
+
+def _split_ini_list(value: str) -> list[str]:
+    result: list[str] = []
+    current: list[str] = []
+    quote = ""
+    escaped = False
+    for char in value:
+        if escaped:
+            current.append(char)
+            escaped = False
+            continue
+        if char == "\\":
+            current.append(char)
+            escaped = True
+            continue
+        if char in ('"', "'"):
+            if quote == char:
+                quote = ""
+            elif not quote:
+                quote = char
+            current.append(char)
+            continue
+        if not quote and char in ",;":
+            candidate = "".join(current).strip()
+            if candidate:
+                result.append(candidate)
+            current.clear()
+            continue
+        current.append(char)
+    candidate = "".join(current).strip()
+    if candidate:
+        result.append(candidate)
+    return result
+
+
+def _decode_c_string(value: str) -> str:
+    result: list[str] = []
+    index = 0
+    while index < len(value):
+        char = value[index]
+        if char != "\\" or index + 1 >= len(value):
+            result.append(char)
+            index += 1
+            continue
+        following = value[index + 1]
+        if following in ('"', "\\", "'"):
+            result.append(following)
+            index += 2
+            continue
+        result.extend(("\\", following))
+        index += 2
+    return "".join(result)
+
+
+def _extract_macro_definitions(
+    shader_files: Iterable[_FileRef],
+) -> dict[str, set[str]]:
+    macros: dict[str, set[str]] = {}
+    for shader in shader_files:
+        content = _strip_comments(_read_text(shader.path))
+        for line in _logical_lines(content):
+            match = _DEFINE_RE.match(line)
+            if not match:
+                continue
+            if not match.group("space") and match.group("body").startswith("("):
+                continue
+            macros.setdefault(match.group("name"), set()).add(
+                match.group("body").strip()
+            )
+    return macros
+
+
+def _extract_preprocessor_definitions(
+    layout: SourceLayout,
+) -> dict[str, set[str]]:
+    macros: dict[str, set[str]] = {}
+    config_files = list(layout.config_files)
+    config_files.extend(
+        sorted(layout.preset_dir.glob("*.ini"), key=lambda path: path.name.casefold())
+    )
+    for config_path in config_files:
+        for line in _logical_lines(_read_text(config_path)):
+            stripped = line.lstrip()
+            if stripped.startswith(("#", ";")):
+                continue
+            key, separator, value = stripped.partition("=")
+            if not separator or key.strip().casefold() != "preprocessordefinitions":
+                continue
+            for definition in _split_ini_list(value):
+                name, has_value, replacement = definition.partition("=")
+                name = name.strip()
+                if not re.fullmatch(r"[A-Za-z_]\w*", name):
+                    continue
+                macros.setdefault(name, set()).add(
+                    replacement.strip() if has_value else "1"
+                )
+    return macros
+
+
+def _expand_macro_expression(
+    expression: str,
+    macros: dict[str, set[str]],
+) -> set[str]:
+    pending: list[tuple[str, frozenset[str]]] = [
+        (expression.strip(), frozenset())
+    ]
+    results: set[str] = set()
+    seen: set[tuple[str, frozenset[str]]] = set()
+    while pending:
+        current, used = pending.pop()
+        state = (current, used)
+        if state in seen:
+            continue
+        if len(seen) >= 256:
+            raise ShaderPackError(
+                f"Macro expansion is too complex: {expression}"
+            )
+        seen.add(state)
+        masked = _mask_string_literals(current)
+        identifier = next(
+            (
+                match
+                for match in _IDENTIFIER_RE.finditer(masked)
+                if match.group(0) in macros and match.group(0) not in used
+            ),
+            None,
+        )
+        if not identifier:
+            results.add(" ".join(current.split()))
+            continue
+        name = identifier.group(0)
+        for replacement in macros[name]:
+            expanded = (
+                current[: identifier.start()]
+                + replacement
+                + current[identifier.end() :]
+            )
+            pending.append((expanded, used | {name}))
+    return results
+
+
+def _include_paths_from_expression(
+    expression: str,
+    macros: dict[str, set[str]],
+) -> set[str]:
+    expression = expression.strip()
+    if expression.startswith("<") and expression.endswith(">"):
+        return {expression[1:-1].strip()}
+
+    paths: set[str] = set()
+    for expanded in _expand_macro_expression(expression, macros):
+        literals = [
+            _decode_c_string(match.group("value"))
+            for match in _STRING_LITERAL_RE.finditer(expanded)
+        ]
+        if literals:
+            paths.add("".join(literals))
+            continue
+        token = expanded.strip().strip('"').strip()
+        if Path(token.replace("\\", "/")).suffix.casefold() in _SHADER_EXTENSIONS:
+            paths.add(token)
+    if not paths:
+        raise ShaderPackError(f"Include expression could not be resolved: {expression}")
+    return paths
+
+
+def _looks_like_texture_file(value: str) -> bool:
+    return Path(value.replace("\\", "/")).suffix.casefold() in _TEXTURE_EXTENSIONS
+
+
+def _texture_source_prefix(expression: str) -> str:
+    pieces = [_decode_c_string(match.group("value")) for match in _STRING_LITERAL_RE.finditer(expression)]
+    prefix = "".join(pieces).replace("\\", "/")
+    if not prefix:
+        return ""
+    if prefix.endswith("/"):
+        return prefix.rstrip("/")
+    if "/" in prefix:
+        return prefix.rsplit("/", 1)[0].rstrip("/")
+    return ""
+
+
+def _strip_preprocessor_directives(text: str) -> str:
+    return "\n".join(
+        line
+        for line in _logical_lines(text)
+        if not line.lstrip().startswith("#")
+    )
+
+
 def _normalize_relative_path(value: str, *, context: str) -> str:
     value = value.strip().replace("\\", "/")
     if not value:
@@ -222,6 +465,11 @@ def _configured_search_paths(
             target = effect_paths if match.group(1).casefold() == "effectsearchpaths" else texture_paths
             for raw_path in _split_search_paths(match.group(2)):
                 expanded = os.path.expandvars(raw_path)
+                while expanded.rstrip().endswith("*"):
+                    expanded = expanded.rstrip()[:-1]
+                expanded = expanded.rstrip("\\/")
+                if not expanded:
+                    continue
                 candidate = Path(expanded)
                 if not candidate.is_absolute():
                     candidate = config_path.parent / candidate
@@ -291,18 +539,22 @@ def _unique_existing_dirs(paths: Iterable[Path]) -> list[Path]:
 
 
 def extract_effect_references(preset_dir: str | Path) -> set[str]:
-    """Extract effect paths from Techniques and TechniqueSorting preset entries."""
+    """Extract effect paths from techniques and per-effect preset sections."""
     preset_path = Path(preset_dir)
     references: set[str] = set()
     for path in sorted(preset_path.glob("*.ini"), key=lambda item: item.name.casefold()):
-        for line in _read_text(path).splitlines():
+        for line in _logical_lines(_read_text(path)):
             stripped = line.lstrip()
             if stripped.startswith(("#", ";")):
+                continue
+            section = re.fullmatch(r"\[([^\]]+\.fx)\]\s*", stripped, re.IGNORECASE)
+            if section:
+                references.add(section.group(1).strip())
                 continue
             key, separator, value = stripped.partition("=")
             if not separator or key.strip().casefold() not in ("techniques", "techniquesorting"):
                 continue
-            for item in value.split(","):
+            for item in _split_ini_list(value):
                 item = item.strip()
                 if not item:
                     continue
@@ -401,9 +653,16 @@ class _ShaderResolver:
             f"Include not found: {include} (from {including_file.relative_path})"
         )
 
-    def collect_dependencies(self, references: Iterable[str]) -> set[_FileRef]:
+    def collect_dependencies(
+        self,
+        references: Iterable[str],
+        extra_macros: dict[str, set[str]] | None = None,
+    ) -> set[_FileRef]:
         selected: set[_FileRef] = set()
         pending = [self.resolve_reference(reference) for reference in references]
+        macros = _extract_macro_definitions(self.records.values())
+        for name, values in (extra_macros or {}).items():
+            macros.setdefault(name, set()).update(values)
 
         while pending:
             current = pending.pop()
@@ -411,12 +670,40 @@ class _ShaderResolver:
                 continue
             selected.add(current)
             content = _strip_comments(_read_text(current.path))
-            for line in content.splitlines():
+            for line in _logical_lines(content):
                 match = _INCLUDE_RE.match(line)
                 if not match:
                     continue
-                include = match.group(1) or match.group(2)
-                pending.append(self.resolve_include(current, include))
+                for include in _include_paths_from_expression(
+                    match.group("expression"), macros
+                ):
+                    pending.append(self.resolve_include(current, include))
+
+            for line in _logical_lines(content):
+                match = _SHADER_EXISTS_RE.match(line)
+                if not match:
+                    continue
+                try:
+                    references = _include_paths_from_expression(
+                        match.group("expression"), macros
+                    )
+                except ShaderPackError:
+                    continue
+                for reference in references:
+                    try:
+                        pending.append(
+                            self.resolve_include(current, reference)
+                        )
+                    except ShaderPackError:
+                        continue
+
+            for match in _SHADER_FILE_LITERAL_RE.finditer(content):
+                reference = _decode_c_string(match.group("value"))
+                try:
+                    pending.append(self.resolve_include(current, reference))
+                except ShaderPackError:
+                    # Non-include strings may be examples or user-facing text.
+                    continue
         return selected
 
 
@@ -437,7 +724,7 @@ class _TextureResolver:
                 self.name_index.setdefault(Path(relative).name.casefold(), []).append(record)
 
     def resolve(self, shader: _FileRef, source: str) -> _FileRef:
-        source = source.replace("\\", "/")
+        source = os.path.expandvars(source).replace("\\", "/")
         normalized = _normalize_relative_path(source, context=f"texture in {shader.relative_path}")
 
         shader_adjacent = shader.path.parent / Path(normalized)
@@ -482,6 +769,28 @@ class _TextureResolver:
             f"Texture not found: {source} (referenced by {shader.relative_path})"
         )
 
+    def resolve_prefix(self, shader: _FileRef, prefix: str) -> set[_FileRef]:
+        normalized = _normalize_relative_path(
+            prefix, context=f"texture prefix in {shader.relative_path}"
+        )
+        shader_parent = posixpath.dirname(shader.relative_path)
+        candidates: list[str] = []
+        if shader_parent:
+            candidates.append(posixpath.join(shader_parent, normalized))
+        candidates.append(normalized)
+
+        result: set[_FileRef] = set()
+        for record in self.records:
+            if not _looks_like_texture_file(record.relative_path):
+                continue
+            relative = record.relative_path.casefold()
+            for candidate in candidates:
+                key = candidate.rstrip("/").casefold()
+                if relative == key or relative.startswith(key + "/"):
+                    result.add(record)
+                    break
+        return result
+
 
 def _common_suffix_length(left: list[str], right: list[str]) -> int:
     count = 0
@@ -495,14 +804,58 @@ def _common_suffix_length(left: list[str], right: list[str]) -> int:
 def _collect_texture_references(
     shader_files: Iterable[_FileRef],
     texture_resolver: _TextureResolver,
+    extra_macros: dict[str, set[str]] | None = None,
 ) -> set[_FileRef]:
+    files = set(shader_files)
+    macros = _extract_macro_definitions(files)
+    for name, values in (extra_macros or {}).items():
+        macros.setdefault(name, set()).update(values)
+
     textures: set[_FileRef] = set()
-    for shader in shader_files:
-        content = _strip_comments(_read_text(shader.path))
+    for shader in files:
+        content = _strip_preprocessor_directives(
+            _strip_comments(_read_text(shader.path))
+        )
         for declaration in _TEXTURE_DECL_RE.finditer(content):
             for match in _TEXTURE_SOURCE_RE.finditer(declaration.group("annotations")):
-                source = match.group(1).replace('\\"', '"')
-                textures.add(texture_resolver.resolve(shader, source))
+                expression = match.group("expression").strip()
+                file_candidates: list[str] = []
+                resolved = False
+                for expanded in _expand_macro_expression(expression, macros):
+                    literals = [
+                        _decode_c_string(item.group("value"))
+                        for item in _STRING_LITERAL_RE.finditer(expanded)
+                    ]
+                    if not literals:
+                        continue
+                    source = "".join(literals).replace("\\", "/")
+                    masked = _mask_string_literals(expanded)
+                    unresolved = {
+                        item.group(0)
+                        for item in _IDENTIFIER_RE.finditer(masked)
+                    }
+                    if not unresolved:
+                        if _looks_like_texture_file(source):
+                            try:
+                                textures.add(
+                                    texture_resolver.resolve(shader, source)
+                                )
+                            except ShaderPackError as error:
+                                file_candidates.append(str(error))
+                            else:
+                                resolved = True
+                        continue
+                    prefix = _texture_source_prefix(expanded)
+                    if prefix:
+                        matches = texture_resolver.resolve_prefix(shader, prefix)
+                        if matches:
+                            textures.update(matches)
+                            resolved = True
+                            continue
+                    if _looks_like_texture_file(source):
+                        file_candidates.append(source)
+                if file_candidates and not resolved:
+                    raise ShaderPackError(file_candidates[0])
     return textures
 
 
@@ -611,8 +964,13 @@ def build_shader_packs(
 
     shader_resolver = _ShaderResolver(layout)
     texture_resolver = _TextureResolver(layout)
-    lite_shaders = shader_resolver.collect_dependencies(references)
-    lite_textures = _collect_texture_references(lite_shaders, texture_resolver)
+    preprocessor_macros = _extract_preprocessor_definitions(layout)
+    lite_shaders = shader_resolver.collect_dependencies(
+        references, preprocessor_macros
+    )
+    lite_textures = _collect_texture_references(
+        lite_shaders, texture_resolver, preprocessor_macros
+    )
 
     full_shaders = set(shader_resolver.records.values())
     full_textures = set(texture_resolver.records)

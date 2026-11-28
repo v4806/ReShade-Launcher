@@ -176,7 +176,7 @@ public:
     explicit ShaderPackManager(const AppData& app);
     Mode CurrentMode() const;
     bool Recover();
-    bool SetMode(Mode mode, bool replace_custom, std::string* error,
+    bool SetMode(Mode mode, bool keep_custom, std::string* error,
                  std::function<void(int)> progress = {});
     std::string StateError() const { return state_error_; }
 

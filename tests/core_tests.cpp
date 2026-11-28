@@ -6,6 +6,9 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include "core/common.h"
 #include "game/game.h"
@@ -44,6 +47,55 @@ bool WriteZip(const std::filesystem::path& path) {
     return ok;
 }
 
+using ShaderPackEntry = std::pair<std::string, std::string>;
+
+rs::Json BuildShaderPackManifest(
+    const std::filesystem::path& scratch,
+    std::string_view kind,
+    const std::vector<ShaderPackEntry>& entries) {
+    rs::Json files = rs::Json::array();
+    for (size_t index = 0; index < entries.size(); ++index) {
+        const auto source =
+            scratch / (std::string(kind) + "-" + std::to_string(index) + ".bin");
+        rs::WriteUtf8Atomic(source, entries[index].second);
+        files.push_back({
+            {"path", entries[index].first},
+            {"size", entries[index].second.size()},
+            {"sha256", rs::Sha256File(source)},
+        });
+    }
+    return {
+        {"schema_version", 1},
+        {"pack_id", std::string(kind) + "-test"},
+        {"kind", std::string(kind)},
+        {"files", files},
+    };
+}
+
+bool WriteShaderPack(const std::filesystem::path& path,
+                     const rs::Json& manifest,
+                     const std::vector<ShaderPackEntry>& entries) {
+    std::filesystem::create_directories(path.parent_path());
+    mz_zip_archive archive{};
+    if (!mz_zip_writer_init_file(
+            &archive, rs::WideToUtf8(path.wstring()).c_str(), 0)) {
+        return false;
+    }
+    const std::string manifest_text = manifest.dump(2);
+    bool ok = mz_zip_writer_add_mem(
+        &archive, "pack.json", manifest_text.data(), manifest_text.size(),
+        MZ_BEST_COMPRESSION);
+    for (const auto& [name, content] : entries) {
+        if (!ok) break;
+        ok = mz_zip_writer_add_mem(
+            &archive, name.c_str(), content.data(), content.size(),
+            MZ_BEST_COMPRESSION);
+    }
+    ok = mz_zip_writer_finalize_archive(&archive) && ok;
+    ok = mz_zip_writer_end(&archive) && ok;
+    return ok;
+}
+
 DWORD WaitForPidFile(const std::filesystem::path& path) {
     for (int attempt = 0; attempt < 50; ++attempt) {
         std::ifstream file(path);
@@ -68,7 +120,39 @@ bool WaitForProcessState(DWORD pid, bool running) {
 
 }  // namespace
 
-int wmain() {
+int wmain(int argc, wchar_t** argv) {
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--shader-mode-switch") {
+        rs::AppData installed(argv[2]);
+        installed.Load();
+        rs::ShaderPackManager shader_packs(installed);
+        std::string error;
+        if (!shader_packs.Recover()) {
+            std::cerr << "FAILED: installed shader recovery: "
+                      << shader_packs.StateError() << '\n';
+            return 1;
+        }
+        if (!shader_packs.SetMode(rs::ShaderPackManager::Mode::Full, true,
+                                  &error)) {
+            std::cerr << "FAILED: switch to full: " << error << '\n';
+            return 1;
+        }
+        if (shader_packs.CurrentMode() != rs::ShaderPackManager::Mode::Full) {
+            std::cerr << "FAILED: full mode was not activated\n";
+            return 1;
+        }
+        if (!shader_packs.SetMode(rs::ShaderPackManager::Mode::Lite, true,
+                                  &error)) {
+            std::cerr << "FAILED: switch back to lite: " << error << '\n';
+            return 1;
+        }
+        if (shader_packs.CurrentMode() != rs::ShaderPackManager::Mode::Lite) {
+            std::cerr << "FAILED: lite mode was not restored\n";
+            return 1;
+        }
+        std::cout << "installed shader mode switch passed\n";
+        return 0;
+    }
+
     const auto temp = std::filesystem::temp_directory_path() /
                       (L"ReShadeLauncherCxxTests-" + std::to_wstring(GetCurrentProcessId()));
     std::error_code ec;
@@ -317,6 +401,93 @@ int wmain() {
     Check(rs::Sha256File(hash_file) ==
               "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
           "SHA-256");
+
+    const auto shader_pack_dir = temp / L"shader-packs";
+    const std::vector<ShaderPackEntry> lite_entries = {
+        {"Shaders/Shared.fx", "lite-shared"},
+        {"Textures/Unicode - 副本.png", "unicode-texture"},
+    };
+    const std::vector<ShaderPackEntry> full_entries = {
+        {"Shaders/Shared.fx", "full-shared"},
+        {"Shaders/FullOnly.fx", "full-only-shader"},
+        {"Textures/FullOnly.png", "full-only-texture"},
+    };
+    const auto lite_manifest =
+        BuildShaderPackManifest(temp, "lite", lite_entries);
+    const auto full_manifest =
+        BuildShaderPackManifest(temp, "full", full_entries);
+    Check(
+        WriteShaderPack(shader_pack_dir / L"lite.zip", lite_manifest,
+                        lite_entries),
+        "lite shader pack fixture created");
+    Check(rs::WriteUtf8Atomic(shader_pack_dir / L"full-manifest.json",
+                              full_manifest.dump(2)),
+          "full shader manifest fixture created");
+
+    const auto shader_root = temp / L"ReShade" / L"reshade_shaders";
+    const auto shared_shader = shader_root / L"Shaders" / L"Shared.fx";
+    const auto full_only_shader =
+        shader_root / L"Shaders" / L"FullOnly.fx";
+    const auto full_only_texture =
+        shader_root / L"Textures" / L"FullOnly.png";
+    const auto custom_shader =
+        shader_root / L"Shaders" / L"Custom.fx";
+    rs::WriteUtf8Atomic(shared_shader, "lite-shared");
+    rs::WriteUtf8Atomic(full_only_shader, "full-only-shader");
+    rs::WriteUtf8Atomic(full_only_texture, "full-only-texture");
+    rs::WriteUtf8Atomic(custom_shader, "custom-shader");
+    Check(rs::WriteUtf8Atomic(
+              temp / L"custom_data" / L"shader_pack_manifest.json",
+              lite_manifest.dump(2)),
+          "active shader manifest fixture written");
+    Check(rs::WriteUtf8Atomic(
+              temp / L"custom_data" / L"shader_pack_state.json",
+              rs::Json{{"mode", "lite"},
+                       {"pack_id", "lite-test"},
+                       {"transaction", false}}
+                  .dump(2)),
+          "active shader state fixture written");
+
+    rs::ShaderPackManager shader_packs(app);
+    Check(shader_packs.Recover(), "shader recovery succeeds");
+    Check(!rs::FileExists(full_only_shader) &&
+              !rs::FileExists(full_only_texture),
+          "recovery removes known stale full-pack files");
+    Check(rs::FileExists(shared_shader) && rs::FileExists(custom_shader),
+          "recovery preserves lite and custom shader files");
+
+    rs::WriteUtf8Atomic(full_only_shader, "full-only-shader");
+    rs::WriteUtf8Atomic(full_only_texture, "full-only-texture");
+    rs::WriteUtf8Atomic(shared_shader, "custom-shared");
+    HANDLE shader_directory_lock = CreateFileW(
+        shader_root.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    Check(shader_directory_lock != INVALID_HANDLE_VALUE,
+          "shader directory lock opened");
+    Check(shader_packs.SetMode(rs::ShaderPackManager::Mode::Lite, true,
+                               &error),
+          "lite switch keeps custom shader files");
+    CloseHandle(shader_directory_lock);
+    Check(!rs::FileExists(full_only_shader) &&
+              !rs::FileExists(full_only_texture),
+          "lite switch removes known stale full-pack files");
+    Check(rs::FileExists(custom_shader),
+          "lite switch preserves unknown custom shader files");
+    Check(rs::ReadUtf8(shared_shader).value_or("") == "custom-shared",
+          "lite switch preserves modified managed shader files");
+    Check(rs::FileExists(shader_root / L"Textures" /
+                         L"Unicode - 副本.png"),
+          "lite switch copies Unicode shader paths");
+
+    rs::WriteUtf8Atomic(custom_shader, "custom-shader");
+    Check(shader_packs.SetMode(rs::ShaderPackManager::Mode::Lite, false,
+                               &error),
+          "built-in-only lite switch succeeds");
+    Check(!rs::FileExists(custom_shader),
+          "built-in-only lite switch removes custom shader files");
+    Check(rs::ReadUtf8(shared_shader).value_or("") == "lite-shared",
+          "built-in-only lite switch deploys the selected pack version");
 
     std::string digest =
         "sha256:c6f6d435e0eeda453804fa66083cc3c1d5a2876be6dabf8d9ef11bbb34d80e1e";
