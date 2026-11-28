@@ -11,7 +11,6 @@ DEFAULT_BASE_URL = (
     "https://raw.githubusercontent.com/v4806/ReShade-Launcher/main/shader-packs/"
 )
 DEFAULT_PART_SIZE = 90 * 1024 * 1024
-PART_PREFIX = "full.zip.part"
 
 
 class SourcePackError(RuntimeError):
@@ -33,15 +32,18 @@ def build_source_parts(
     full_data = full_zip.read_bytes()
     if not full_data:
         raise SourcePackError("full shader ZIP is empty")
+    full_hash = hashlib.sha256(full_data).hexdigest()
+    part_prefix = f"full-{full_hash[:16]}.part"
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    for existing in output_dir.glob(f"{PART_PREFIX}[0-9][0-9]"):
-        existing.unlink()
+    for existing in output_dir.glob("full*.part[0-9][0-9]"):
+        if existing.is_file():
+            existing.unlink()
 
     parts = []
     for index, offset in enumerate(range(0, len(full_data), part_size), start=1):
         content = full_data[offset : offset + part_size]
-        name = f"{PART_PREFIX}{index:02d}"
+        name = f"{part_prefix}{index:02d}"
         path = output_dir / name
         temporary = path.with_name(path.name + ".tmp")
         temporary.write_bytes(content)
@@ -56,7 +58,7 @@ def build_source_parts(
 
     descriptor = {
         "size": len(full_data),
-        "sha256": hashlib.sha256(full_data).hexdigest(),
+        "sha256": full_hash,
         "parts": parts,
     }
     output = output_dir / "full.json"

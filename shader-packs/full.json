@@ -3,12 +3,12 @@
     "sha256": "f3c4d4eb968b1f8005f3d1119c1979a96bf69a25a64e2814ecaa381a2876aef5",
     "parts": [
         {
-            "url": "https://raw.githubusercontent.com/v4806/ReShade-Launcher/main/shader-packs/full.zip.part01",
+            "url": "https://raw.githubusercontent.com/v4806/ReShade-Launcher/main/shader-packs/full-f3c4d4eb968b1f80.part01",
             "size": 94371840,
             "sha256": "5f8ab2fc0ab9b1113b9e2ae9f7478a2e137eee2196ae5bbe8011d1f658439f1d"
         },
         {
-            "url": "https://raw.githubusercontent.com/v4806/ReShade-Launcher/main/shader-packs/full.zip.part02",
+            "url": "https://raw.githubusercontent.com/v4806/ReShade-Launcher/main/shader-packs/full-f3c4d4eb968b1f80.part02",
             "size": 92918840,
             "sha256": "d382d522a082743ca4d05ca000bb51dd8f74a157d8f2bd338680323c0a195582"
         }
