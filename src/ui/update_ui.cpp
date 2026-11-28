@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <exception>
+#include <fstream>
 #include <memory>
 #include <thread>
 
@@ -76,6 +77,129 @@ void MarkShaderCacheVerified(const std::filesystem::path& pack,
         Json{{"size", size},
              {"sha256", std::string(sha256)},
              {"last_write_time", modified.time_since_epoch().count()}});
+}
+
+std::filesystem::path DownloadFullShaderPack(
+    reshade_launcher::update::UpdateClient& client, const Json& descriptor,
+    const std::filesystem::path& destination,
+    const reshade_launcher::update::DownloadProgressCallback& progress,
+    const reshade_launcher::update::CancelCallback& cancel) {
+    const auto size = descriptor.at("size").get<std::uint64_t>();
+    const auto sha = descriptor.at("sha256").get<std::string>();
+    if (!descriptor.contains("parts")) {
+        return client.DownloadFile(
+            descriptor.at("url").get<std::string>(), size, sha, destination,
+            progress, cancel);
+    }
+
+    const auto& parts = descriptor.at("parts");
+    if (!parts.is_array() || parts.empty()) {
+        throw reshade_launcher::update::UpdateError(
+            "full shader descriptor has no source parts");
+    }
+
+    struct Part {
+        std::string url;
+        std::uint64_t size = 0;
+        std::string sha256;
+        std::filesystem::path path;
+    };
+    std::vector<Part> downloads;
+    std::uint64_t total_size = 0;
+    for (size_t index = 0; index < parts.size(); ++index) {
+        const auto& item = parts[index];
+        Part part;
+        part.url = item.at("url").get<std::string>();
+        part.size = item.at("size").get<std::uint64_t>();
+        part.sha256 = item.at("sha256").get<std::string>();
+        if (part.size == 0) {
+            throw reshade_launcher::update::UpdateError(
+                "full shader source part is empty");
+        }
+        wchar_t suffix[16]{};
+        swprintf_s(suffix, L".source-part%02zu", index + 1);
+        part.path = destination;
+        part.path += suffix;
+        total_size += part.size;
+        downloads.push_back(std::move(part));
+    }
+    if (total_size != size) {
+        throw reshade_launcher::update::UpdateError(
+            "full shader source parts do not match the declared size");
+    }
+
+    std::uint64_t completed = 0;
+    for (const auto& part : downloads) {
+        client.DownloadFile(
+            part.url, part.size, part.sha256, part.path,
+            [&](const reshade_launcher::update::DownloadProgress& update) {
+                if (progress) {
+                    progress({completed + update.downloadedBytes, size});
+                }
+            },
+            cancel);
+        completed += part.size;
+    }
+
+    auto assembled = destination;
+    assembled += L".assembling";
+    std::error_code error;
+    std::filesystem::remove(assembled, error);
+    try {
+        std::ofstream output(assembled, std::ios::binary | std::ios::trunc);
+        if (!output) {
+            throw reshade_launcher::update::UpdateError(
+                "cannot create the combined full shader pack");
+        }
+        std::vector<char> buffer(1024 * 1024);
+        for (const auto& part : downloads) {
+            if (cancel && cancel()) {
+                throw reshade_launcher::update::UpdateCancelled(
+                    "download cancelled");
+            }
+            std::ifstream input(part.path, std::ios::binary);
+            if (!input) {
+                throw reshade_launcher::update::UpdateError(
+                    "cannot read a downloaded full shader part");
+            }
+            while (input) {
+                input.read(buffer.data(),
+                           static_cast<std::streamsize>(buffer.size()));
+                const auto count = input.gcount();
+                if (count > 0) {
+                    output.write(buffer.data(), count);
+                }
+            }
+            if (!input.eof()) {
+                throw reshade_launcher::update::UpdateError(
+                    "failed while reading a full shader source part");
+            }
+        }
+        output.close();
+        if (!output) {
+            throw reshade_launcher::update::UpdateError(
+                "failed while combining the full shader pack");
+        }
+        if (std::filesystem::file_size(assembled, error) != size || error ||
+            ToLower(Sha256File(assembled)) != ToLower(sha)) {
+            throw reshade_launcher::update::UpdateError(
+                "the combined full shader pack failed verification");
+        }
+        if (!MoveFileExW(
+                assembled.c_str(), destination.c_str(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            throw reshade_launcher::update::UpdateError(
+                "cannot finalize the full shader pack");
+        }
+    } catch (...) {
+        std::filesystem::remove(assembled, error);
+        throw;
+    }
+
+    for (const auto& part : downloads) {
+        std::filesystem::remove(part.path, error);
+    }
+    return destination;
 }
 
 std::wstring ReplaceToken(std::wstring text, std::wstring_view token,
@@ -844,7 +968,6 @@ bool EnsureFullShaderPack(HWND owner, const AppData& app,
         return false;
     }
     try {
-        const auto url = descriptor->at("url").get<std::string>();
         const auto size = descriptor->at("size").get<uint64_t>();
         const auto sha = descriptor->at("sha256").get<std::string>();
         const auto destination =
@@ -882,7 +1005,8 @@ bool EnsureFullShaderPack(HWND owner, const AppData& app,
             translation,
             [&](reshade_launcher::update::DownloadProgressCallback progress,
                 reshade_launcher::update::CancelCallback cancel) {
-                return client.DownloadFile(url, size, sha, destination, progress, cancel);
+                return DownloadFullShaderPack(
+                    client, *descriptor, destination, progress, cancel);
             });
         if (!download || !download->success) {
             if (download && !download->cancelled) {

@@ -382,10 +382,6 @@ Reset-GeneratedDirectory -Path $stageDir
 Reset-GeneratedDirectory -Path $defaultsDir
 Reset-GeneratedDirectory -Path $releaseDir
 
-Get-ChildItem -LiteralPath $modLoaderOutputDir -Filter "*.zip" -File | ForEach-Object {
-    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $releaseDir $_.Name) -Force
-}
-
 Copy-FileIfPresent -Source $mainExe -DestinationDirectory $stageDir
 Copy-FileIfPresent -Source $debugExe -DestinationDirectory $stageDir
 Copy-FileIfPresent -Source $updaterExe -DestinationDirectory $stageDir
@@ -518,27 +514,19 @@ Copy-Item `
     -Force
 
 $fullShaderSource = Join-Path $shaderBuildDir "full.zip"
-$fullShaderHash = (Get-FileHash -LiteralPath $fullShaderSource -Algorithm SHA256).Hash.ToLowerInvariant()
-$fullShaderAssetName =
-    "ReShade-Launcher-shaders-full-$($fullShaderHash.Substring(0, 16)).zip"
-$fullShaderAsset = Join-Path $releaseDir $fullShaderAssetName
+$sourceShaderPackDir = Join-Path $root "shader-packs"
+$fullShaderSourceBuilder = Join-Path $root "tools\build_full_shader_source.py"
+Invoke-Checked $python @(
+    $fullShaderSourceBuilder,
+    "--full-zip",
+    $fullShaderSource,
+    "--output-dir",
+    $sourceShaderPackDir
+) $root
 Copy-Item `
-    -LiteralPath $fullShaderSource `
-    -Destination $fullShaderAsset `
+    -LiteralPath (Join-Path $sourceShaderPackDir "full.json") `
+    -Destination (Join-Path $shaderPackDir "full.json") `
     -Force
-
-$fullShaderItem = Get-Item -LiteralPath $fullShaderAsset
-$fullShaderDescriptor = [ordered]@{
-    url = "https://github.com/v4806/ReShade-Launcher/releases/download/v$appVersion/$fullShaderAssetName"
-    size = $fullShaderItem.Length
-    sha256 = $fullShaderHash
-}
-$fullShaderJson = $fullShaderDescriptor | ConvertTo-Json
-[IO.File]::WriteAllText(
-    (Join-Path $shaderPackDir "full.json"),
-    $fullShaderJson,
-    [Text.UTF8Encoding]::new($false)
-)
 
 $liteShaderDir = Join-Path $defaultsDir "ReShade\reshade_shaders"
 Expand-ZipEntries `

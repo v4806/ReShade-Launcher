@@ -77,16 +77,38 @@ def verify_mod_loaders(version: dict, token: str) -> None:
         print(f"Mod loader OK: {name} ({len(content)} bytes)")
 
 
-def verify_full_shader(descriptor: dict, tag: str, work: Path) -> None:
-    expected_path = f"/releases/download/{tag}/"
-    if urllib.parse.urlsplit(descriptor["url"]).path.find(expected_path) < 0:
-        raise RuntimeError("Full shader URL does not point to the requested tag")
-    output = work / Path(urllib.parse.urlsplit(descriptor["url"]).path).name
-    download(descriptor["url"], output)
-    if output.stat().st_size != descriptor["size"]:
-        raise RuntimeError("Full shader size mismatch")
+def verify_full_shader(descriptor: dict, local_parts: Path, work: Path) -> None:
+    parts = descriptor.get("parts")
+    if not isinstance(parts, list) or not parts:
+        raise RuntimeError("Full shader descriptor has no source parts")
+    output = work / "full.zip"
+    total_size = 0
+    with output.open("wb") as combined:
+        for index, part in enumerate(parts, start=1):
+            url = part["url"]
+            name = Path(urllib.parse.urlsplit(url).path).name
+            local = local_parts / name
+            download(url, work / name)
+            downloaded = work / name
+            if downloaded.stat().st_size != part["size"]:
+                raise RuntimeError(f"Full shader part size mismatch: {name}")
+            if sha256_file(downloaded) != part["sha256"]:
+                raise RuntimeError(f"Full shader part SHA-256 mismatch: {name}")
+            if (
+                not local.is_file()
+                or local.stat().st_size != part["size"]
+                or sha256_file(local) != part["sha256"]
+            ):
+                raise RuntimeError(f"Local source shader part mismatch: {name}")
+            with downloaded.open("rb") as source:
+                while block := source.read(1024 * 1024):
+                    combined.write(block)
+            total_size += part["size"]
+            print(f"Full shader part OK: {index}/{len(parts)} {name}")
+    if total_size != descriptor["size"] or output.stat().st_size != descriptor["size"]:
+        raise RuntimeError("Combined full shader size mismatch")
     if sha256_file(output) != descriptor["sha256"]:
-        raise RuntimeError("Full shader SHA-256 mismatch")
+        raise RuntimeError("Combined full shader SHA-256 mismatch")
     with zipfile.ZipFile(output) as archive:
         names = archive.namelist()
     if "pack.json" not in names or not any(name.startswith("Shaders/") for name in names):
@@ -123,16 +145,9 @@ def main() -> int:
     tag_version = arguments.tag.removeprefix("v")
     installer_name = f"ReShade-Launcher-installer-v{tag_version}.exe"
     portable_name = f"ReShade-Launcher-portable-v{tag_version}.zip"
-    full_shader_name = Path(
-        urllib.parse.urlsplit(full_descriptor["url"]).path
-    ).name
     expected_names = {
         installer_name,
         portable_name,
-        full_shader_name,
-        *KNOWN_MOD_LOADERS,
-        "update_manifest.json",
-        "version.json",
     }
     assets = {asset["name"]: asset for asset in release["assets"]}
     if set(assets) != expected_names:
@@ -181,7 +196,9 @@ def main() -> int:
 
     verify_mod_loaders(version, token)
     with tempfile.TemporaryDirectory(prefix="ReShadeOnlineVerify-") as directory:
-        verify_full_shader(full_descriptor, arguments.tag, Path(directory))
+        verify_full_shader(
+            full_descriptor, arguments.full_descriptor.parent, Path(directory)
+        )
 
     print(
         f"Verified release {arguments.tag}: "

@@ -49,24 +49,9 @@ function Get-ReleaseAssetPath {
 $version = $Tag.TrimStart("v", "V")
 $installerName = "ReShade-Launcher-installer-v$version.exe"
 $portableName = "ReShade-Launcher-portable-v$version.zip"
-$fullShaders = @(
-    Get-ChildItem -LiteralPath $releaseDir -File |
-        Where-Object { $_.Name -like "ReShade-Launcher-shaders-full-*.zip" }
-)
-if ($fullShaders.Count -ne 1) {
-    throw "Expected exactly one full shader asset, found $($fullShaders.Count)."
-}
-
 $assetNames = @(
     $installerName,
-    $portableName,
-    $fullShaders[0].Name,
-    "AzurPromilia.zip",
-    "Client-Win64-Shipping.zip",
-    "Endfield.zip",
-    "ZenlessZoneZero.zip",
-    "update_manifest.json",
-    "version.json"
+    $portableName
 )
 $assets = @(
     $assetNames | ForEach-Object {
