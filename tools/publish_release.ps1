@@ -14,7 +14,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $releaseDir = Join-Path $root "dist\release"
 $notesPath = (Resolve-Path -LiteralPath $NotesFile).Path
-$notes = Get-Content -LiteralPath $notesPath -Raw
+$notes = [IO.File]::ReadAllText($notesPath, [Text.Encoding]::UTF8)
 
 function Get-GitHubToken {
     foreach ($name in @("GH_TOKEN", "GITHUB_TOKEN")) {
