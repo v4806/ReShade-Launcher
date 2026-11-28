@@ -223,6 +223,7 @@ private:
     HICON window_icon_large_ = nullptr;
     HICON window_icon_small_ = nullptr;
     HICON tray_icon_ = nullptr;
+    HICON tray_overlay_icon_ = nullptr;
     size_t config_menu_offset_ = 0;
 
     ID2D1Factory* d2d_factory_ = nullptr;

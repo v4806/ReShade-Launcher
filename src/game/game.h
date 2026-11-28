@@ -86,6 +86,8 @@ public:
     InjectionPlan BuildInjectionPlan(const Json& config, std::string* error) const;
     LaunchResult Launch(const Json& config, LogCallback log = {});
     bool Terminate(DWORD pid);
+    static bool TerminateTree(DWORD pid);
+    static bool TerminateTrees(const std::vector<DWORD>& pids);
     bool IsRunning(DWORD pid) const;
     static bool IsExecutableRunning(std::wstring_view exe_name);
     static bool IsProcessIdPresent(DWORD pid);

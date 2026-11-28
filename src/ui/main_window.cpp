@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -240,6 +241,150 @@ HICON LoadIconFromPath(IWICImagingFactory* wic_factory,
     frame->Release();
     decoder->Release();
     return icon;
+}
+
+HICON CreateGameRunningTrayIcon(HICON base_icon, UINT size) {
+    if (!base_icon || size == 0) return nullptr;
+
+    const int icon_size = static_cast<int>(size);
+    const int mask_stride = ((icon_size + 31) / 32) * 4;
+    BITMAPINFO color_info{};
+    color_info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    color_info.bmiHeader.biWidth = icon_size;
+    color_info.bmiHeader.biHeight = -icon_size;
+    color_info.bmiHeader.biPlanes = 1;
+    color_info.bmiHeader.biBitCount = 32;
+    color_info.bmiHeader.biCompression = BI_RGB;
+    BITMAPINFO mask_info = color_info;
+    mask_info.bmiHeader.biBitCount = 1;
+
+    void* color_bits = nullptr;
+    void* mask_bits = nullptr;
+    HDC screen = GetDC(nullptr);
+    HBITMAP color_bitmap =
+        CreateDIBSection(screen, &color_info, DIB_RGB_COLORS, &color_bits,
+                         nullptr, 0);
+    HBITMAP mask_bitmap =
+        CreateDIBSection(screen, &mask_info, DIB_RGB_COLORS, &mask_bits,
+                         nullptr, 0);
+    HDC color_dc = CreateCompatibleDC(screen);
+    HDC mask_dc = CreateCompatibleDC(screen);
+    HICON result = nullptr;
+
+    if (color_bitmap && mask_bitmap && color_bits && mask_bits && color_dc &&
+        mask_dc) {
+        memset(color_bits, 0,
+               static_cast<size_t>(icon_size) * icon_size * 4);
+        memset(mask_bits, 0xFF,
+               static_cast<size_t>(mask_stride) * icon_size);
+
+        HGDIOBJ previous_color = SelectObject(color_dc, color_bitmap);
+        HGDIOBJ previous_mask = SelectObject(mask_dc, mask_bitmap);
+        SetBkMode(color_dc, TRANSPARENT);
+        SetBkColor(mask_dc, RGB(255, 255, 255));
+        SetTextColor(mask_dc, RGB(0, 0, 0));
+
+        DrawIconEx(color_dc, 0, 0, base_icon, icon_size, icon_size, 0,
+                   nullptr, DI_NORMAL);
+        DrawIconEx(mask_dc, 0, 0, base_icon, icon_size, icon_size, 0,
+                   nullptr, DI_MASK);
+
+        auto* color_pixels = static_cast<BYTE*>(color_bits);
+        auto* mask_pixels = static_cast<BYTE*>(mask_bits);
+        for (int y = 0; y < icon_size; ++y) {
+            for (int x = 0; x < icon_size; ++x) {
+                const bool transparent =
+                    (mask_pixels[y * mask_stride + x / 8] &
+                     (0x80u >> (x % 8))) != 0;
+                color_pixels[(static_cast<size_t>(y) * icon_size + x) * 4 + 3] =
+                    transparent ? 0 : 255;
+            }
+        }
+
+        constexpr double kDotRed = 35.0;
+        constexpr double kDotGreen = 229.0;
+        constexpr double kDotBlue = 137.0;
+        constexpr int kSamplesPerAxis = 4;
+        const double diameter = std::max(5.0, icon_size * 0.5);
+        const double radius = diameter * 0.5;
+        const double center = icon_size - 1.0 - radius;
+        const double radius_squared = radius * radius;
+        for (int y = 0; y < icon_size; ++y) {
+            for (int x = 0; x < icon_size; ++x) {
+                int inside = 0;
+                for (int sample_y = 0; sample_y < kSamplesPerAxis;
+                     ++sample_y) {
+                    for (int sample_x = 0; sample_x < kSamplesPerAxis;
+                         ++sample_x) {
+                        const double px =
+                            x + (sample_x + 0.5) / kSamplesPerAxis;
+                        const double py =
+                            y + (sample_y + 0.5) / kSamplesPerAxis;
+                        const double dx = px - center;
+                        const double dy = py - center;
+                        if (dx * dx + dy * dy <= radius_squared) ++inside;
+                    }
+                }
+                if (inside == 0) continue;
+
+                const double source_alpha =
+                    static_cast<double>(inside) /
+                    (kSamplesPerAxis * kSamplesPerAxis);
+                BYTE* pixel =
+                    color_pixels +
+                    (static_cast<size_t>(y) * icon_size + x) * 4;
+                const double destination_alpha = pixel[3] / 255.0;
+                const double output_alpha =
+                    source_alpha + destination_alpha * (1.0 - source_alpha);
+                if (output_alpha > 0.0) {
+                    const double destination_weight =
+                        destination_alpha * (1.0 - source_alpha);
+                    const double output_weight =
+                        source_alpha + destination_weight;
+                    pixel[0] = static_cast<BYTE>(std::clamp(
+                        (kDotBlue * source_alpha + pixel[0] * destination_weight) /
+                            output_weight,
+                        0.0, 255.0));
+                    pixel[1] = static_cast<BYTE>(std::clamp(
+                        (kDotGreen * source_alpha + pixel[1] * destination_weight) /
+                            output_weight,
+                        0.0, 255.0));
+                    pixel[2] = static_cast<BYTE>(std::clamp(
+                        (kDotRed * source_alpha + pixel[2] * destination_weight) /
+                            output_weight,
+                        0.0, 255.0));
+                }
+                pixel[3] = static_cast<BYTE>(
+                    std::lround(output_alpha * 255.0));
+                mask_pixels[y * mask_stride + x / 8] &=
+                    static_cast<BYTE>(~(0x80u >> (x % 8)));
+            }
+        }
+
+        SelectObject(mask_dc, previous_mask);
+        SelectObject(color_dc, previous_color);
+        ICONINFO icon_info{};
+        icon_info.fIcon = TRUE;
+        icon_info.hbmMask = mask_bitmap;
+        icon_info.hbmColor = color_bitmap;
+        result = CreateIconIndirect(&icon_info);
+    }
+
+    if (mask_dc) DeleteDC(mask_dc);
+    if (color_dc) DeleteDC(color_dc);
+    if (screen) ReleaseDC(nullptr, screen);
+    if (mask_bitmap) DeleteObject(mask_bitmap);
+    if (color_bitmap) DeleteObject(color_bitmap);
+    return result;
+}
+
+std::vector<DWORD> LaunchSessionProcessRoots(const LaunchSession& session) {
+    std::vector<DWORD> roots;
+    if (session.target_pid) roots.push_back(session.target_pid);
+    if (session.root_pid) roots.push_back(session.root_pid);
+    roots.insert(roots.end(), session.extra_pids.begin(),
+                 session.extra_pids.end());
+    return roots;
 }
 
 ID2D1Bitmap* LoadIconBitmap(IWICImagingFactory* wic_factory,
@@ -705,9 +850,11 @@ MainWindow::~MainWindow() {
     if (window_icon_large_) DestroyIcon(window_icon_large_);
     if (window_icon_small_) DestroyIcon(window_icon_small_);
     if (tray_icon_) DestroyIcon(tray_icon_);
+    if (tray_overlay_icon_) DestroyIcon(tray_overlay_icon_);
     window_icon_large_ = nullptr;
     window_icon_small_ = nullptr;
     tray_icon_ = nullptr;
+    tray_overlay_icon_ = nullptr;
     DiscardGraphics();
     SafeRelease(d2d_factory_);
     SafeRelease(dwrite_factory_);
@@ -2197,6 +2344,7 @@ void MainWindow::OnClick(POINT point) {
                                       L"Launching..."));
             } else if (active_session_) {
                 StopActiveSession();
+                UpdateTrayIcon();
             } else if (selected_index_ >= 0) {
                 const auto process_ids = ProcessManager::FindProcessIdsByName(
                     profiles_[selected_index_].game_exe.filename().wstring());
@@ -2455,14 +2603,8 @@ void MainWindow::StartLaunch(bool shortcut) {
         if (!PostMessageW(window, kLaunchDone, 0,
                           reinterpret_cast<LPARAM>(payload))) {
             if (payload->session.Valid()) {
-                thread_processes.Terminate(payload->session.target_pid);
-                thread_processes.Terminate(payload->session.root_pid);
-                for (DWORD pid : payload->session.extra_pids) {
-                    if (pid != payload->session.root_pid &&
-                        pid != payload->session.target_pid) {
-                        thread_processes.Terminate(pid);
-                    }
-                }
+                ProcessManager::TerminateTrees(
+                    LaunchSessionProcessRoots(payload->session));
             }
             delete payload;
         }
@@ -2474,14 +2616,8 @@ void MainWindow::OnLaunchFinished(LaunchPayload* payload) {
     if (!payload) return;
     if (payload->launch_id != active_launch_id_) {
         if (payload->session.Valid()) {
-            processes_.Terminate(payload->session.target_pid);
-            processes_.Terminate(payload->session.root_pid);
-            for (DWORD pid : payload->session.extra_pids) {
-                if (pid != payload->session.root_pid &&
-                    pid != payload->session.target_pid) {
-                    processes_.Terminate(pid);
-                }
-            }
+            ProcessManager::TerminateTrees(
+                LaunchSessionProcessRoots(payload->session));
         }
         return;
     }
@@ -2552,6 +2688,7 @@ void MainWindow::OnLaunchFinished(LaunchPayload* payload) {
 void MainWindow::OnGameExited(std::uint64_t launch_id) {
     if (launch_id == 0 || launch_id != active_launch_id_) return;
     StopActiveSession();
+    UpdateTrayIcon();
     busy_ = false;
     center_stop_ = true;
     SetStatus(translation_.Get("cxx.launch.status.exited", "Game exited"));
@@ -2569,19 +2706,8 @@ void MainWindow::StopActiveSession() {
         return;
     }
     center_stop_ = true;
-    if (active_session_->target_pid) {
-        processes_.Terminate(active_session_->target_pid);
-    }
-    if (active_session_->root_pid &&
-        active_session_->root_pid != active_session_->target_pid) {
-        processes_.Terminate(active_session_->root_pid);
-    }
-    for (DWORD pid : active_session_->extra_pids) {
-        if (pid != active_session_->root_pid &&
-            pid != active_session_->target_pid) {
-            processes_.Terminate(pid);
-        }
-    }
+    ProcessManager::TerminateTrees(
+        LaunchSessionProcessRoots(*active_session_));
     active_session_.reset();
     active_launch_id_ = 0;
     poll_target_exit_ = false;
@@ -3429,9 +3555,11 @@ void MainWindow::UpdateWindowIcons() {
     if (window_icon_large_) DestroyIcon(window_icon_large_);
     if (window_icon_small_) DestroyIcon(window_icon_small_);
     if (tray_icon_) DestroyIcon(tray_icon_);
+    if (tray_overlay_icon_) DestroyIcon(tray_overlay_icon_);
     window_icon_large_ = nullptr;
     window_icon_small_ = nullptr;
     tray_icon_ = nullptr;
+    tray_overlay_icon_ = nullptr;
 
     std::filesystem::path icon_path;
     if (selected_index_ >= 0 &&
@@ -3479,13 +3607,23 @@ void MainWindow::UpdateWindowIcons() {
 }
 
 void MainWindow::UpdateTrayIcon() {
+    HICON base_icon =
+        tray_icon_ ? tray_icon_ : LoadIconW(instance_, MAKEINTRESOURCEW(1));
+    if (!base_icon) base_icon = LoadIconW(nullptr, IDI_APPLICATION);
+    HICON previous_overlay = tray_overlay_icon_;
+    tray_overlay_icon_ =
+        active_session_
+            ? CreateGameRunningTrayIcon(
+                  base_icon,
+                  static_cast<UINT>(GetSystemMetricsForDpi(SM_CXSMICON, dpi_)))
+            : nullptr;
+
     tray_.cbSize = sizeof(tray_);
     tray_.hWnd = hwnd_;
     tray_.uID = 1;
     tray_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     tray_.uCallbackMessage = kTrayCallback;
-    tray_.hIcon = tray_icon_ ? tray_icon_ : LoadIconW(instance_, MAKEINTRESOURCEW(1));
-    if (!tray_.hIcon) tray_.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    tray_.hIcon = tray_overlay_icon_ ? tray_overlay_icon_ : base_icon;
     std::wstring tooltip =
         Localized(translation_, "cxx.tray.tooltip", L"Launcher - {name}");
     tooltip = ReplaceToken(tooltip, L"{name}",
@@ -3503,6 +3641,7 @@ void MainWindow::UpdateTrayIcon() {
             tray_visible_ = false;
         }
     }
+    if (previous_overlay) DestroyIcon(previous_overlay);
 }
 
 void MainWindow::HideToTray() {

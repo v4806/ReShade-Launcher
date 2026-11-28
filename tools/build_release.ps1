@@ -358,6 +358,16 @@ Invoke-Checked $python @(
     $versionJsonFile
 ) $root
 
+$updateManifestBuilder = Join-Path $root "tools\generate_update_manifest.py"
+$updateManifestFile = Join-Path $root "update_manifest.json"
+Invoke-Checked $python @(
+    $updateManifestBuilder,
+    "--source",
+    $root,
+    "--out",
+    $updateManifestFile
+) $root
+
 $mainExe = Join-Path $buildDir "bin\ReShade Launcher Build.exe"
 $debugExe = Join-Path $buildDir "bin\ReShade Debug.exe"
 $debugPdb = Join-Path $buildDir "bin\ReShade Debug.pdb"
@@ -371,6 +381,10 @@ foreach ($requiredPath in @($mainExe, $debugExe, $debugPdb, $updaterExe)) {
 Reset-GeneratedDirectory -Path $stageDir
 Reset-GeneratedDirectory -Path $defaultsDir
 Reset-GeneratedDirectory -Path $releaseDir
+
+Get-ChildItem -LiteralPath $modLoaderOutputDir -Filter "*.zip" -File | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $releaseDir $_.Name) -Force
+}
 
 Copy-FileIfPresent -Source $mainExe -DestinationDirectory $stageDir
 Copy-FileIfPresent -Source $debugExe -DestinationDirectory $stageDir

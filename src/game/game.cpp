@@ -224,19 +224,40 @@ void AppendUniquePath(std::vector<std::filesystem::path>* paths,
     if (existing == paths->end()) paths->push_back(path);
 }
 
-void TerminateProcessTrees(const std::vector<DWORD>& pids) {
+bool TerminateProcessTrees(const std::vector<DWORD>& pids) {
+    std::set<DWORD> roots;
     for (DWORD pid : pids) {
-        if (pid == 0 || pid == GetCurrentProcessId()) continue;
-        const auto tree = SnapshotProcessTree(pid);
-        for (auto it = tree.rbegin(); it != tree.rend(); ++it) {
-            if (*it == GetCurrentProcessId()) continue;
-            HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, *it);
-            if (process) {
-                TerminateProcess(process, 1);
-                CloseHandle(process);
-            }
+        if (pid != 0 && pid != GetCurrentProcessId()) roots.insert(pid);
+    }
+    if (roots.empty()) return true;
+
+    std::set<DWORD> tree;
+    for (DWORD root : roots) {
+        const auto descendants = SnapshotProcessTree(root);
+        tree.insert(root);
+        tree.insert(descendants.begin(), descendants.end());
+    }
+    for (auto it = tree.rbegin(); it != tree.rend(); ++it) {
+        if (*it == GetCurrentProcessId()) continue;
+        HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, *it);
+        if (process) {
+            TerminateProcess(process, 1);
+            CloseHandle(process);
         }
     }
+
+    for (int attempt = 0; attempt < 25; ++attempt) {
+        bool running = false;
+        for (DWORD pid : tree) {
+            if (ProcessManager::IsProcessIdPresent(pid)) {
+                running = true;
+                break;
+            }
+        }
+        if (!running) return true;
+        Sleep(40);
+    }
+    return false;
 }
 
 }  // namespace
@@ -815,17 +836,15 @@ DWORD ProcessManager::FindProcessIdByPath(
 }
 
 bool ProcessManager::Terminate(DWORD pid) {
-    const auto pids = SnapshotProcessTree(pid);
-    bool ok = true;
-    for (auto it = pids.rbegin(); it != pids.rend(); ++it) {
-        if (*it == GetCurrentProcessId()) continue;
-        HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, *it);
-        if (process) {
-            ok = TerminateProcess(process, 1) != FALSE && ok;
-            CloseHandle(process);
-        }
-    }
-    return ok;
+    return TerminateTree(pid);
+}
+
+bool ProcessManager::TerminateTree(DWORD pid) {
+    return TerminateProcessTrees({pid});
+}
+
+bool ProcessManager::TerminateTrees(const std::vector<DWORD>& pids) {
+    return TerminateProcessTrees(pids);
 }
 
 struct WindowSearch {

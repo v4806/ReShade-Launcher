@@ -28,9 +28,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build_release.ps1 -I
 
 - `dist\release\ReShade-Launcher-installer-v3.0.0.exe`
 - `dist\release\ReShade-Launcher-portable-v3.0.0.zip`
-- `dist\release\ReShade-Launcher-shaders-full-v1.zip`
+- `dist\release\ReShade-Launcher-shaders-full-<sha256-prefix>.zip`
 
-内置 Mod 加载器的按需下载包位于 `mod-loaders\`，构建时会根据 `MOD_loader\` 内容生成并写入 `version.json`。Inno Setup 脚本位于 `packaging\ReShade-Launcher.iss`。完整着色器包作为 GitHub Release 资产单独发布，不进入安装器或便携包；内置 Mod 加载器也不会进入安装器或便携包。
+内置 Mod 加载器的按需下载包位于 `mod-loaders\`，构建时会根据 `MOD_loader\` 内容生成并写入 `version.json`，同时复制到发布目录供 Release 附件使用。`update_manifest.json` 会为仍在使用 Python 2.6.x 的旧版更新按钮生成兼容资源。Inno Setup 脚本位于 `packaging\ReShade-Launcher.iss`。完整着色器包作为 GitHub Release 资产单独发布，不进入安装器或便携包；内置 Mod 加载器也不会进入安装器或便携包。
 
 程序目录同时包含 `ReShade Debug.exe`。它带独立控制台和调试日志，日志写入 `%LOCALAPPDATA%\ReShade-Launcher\logs`；构建目录中同时保留 PDB 供开发定位。
 

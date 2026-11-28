@@ -44,6 +44,28 @@ bool WriteZip(const std::filesystem::path& path) {
     return ok;
 }
 
+DWORD WaitForPidFile(const std::filesystem::path& path) {
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        std::ifstream file(path);
+        long long pid = 0;
+        if (file >> pid && pid > 0) {
+            return static_cast<DWORD>(pid);
+        }
+        Sleep(100);
+    }
+    return 0;
+}
+
+bool WaitForProcessState(DWORD pid, bool running) {
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        if (rs::ProcessManager::IsProcessIdPresent(pid) == running) {
+            return true;
+        }
+        Sleep(100);
+    }
+    return false;
+}
+
 }  // namespace
 
 int wmain() {
@@ -305,6 +327,51 @@ int wmain() {
     Check(digest ==
               "c6f6d435e0eeda453804fa66083cc3c1d5a2876be6dabf8d9ef11bbb34d80e1e",
           "SHA-256 in-place normalization");
+
+    const auto root_pid_file = temp / L"process-tree-root.pid";
+    const auto child_pid_file = temp / L"process-tree-child.pid";
+    const std::filesystem::path powershell =
+        L"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    const std::wstring script =
+        L"$p = Start-Process -FilePath '" + powershell.wstring() +
+        L"' -ArgumentList '-NoProfile','-NonInteractive','-Command',"
+        L"'Start-Sleep -Seconds 30' -WindowStyle Hidden -PassThru; "
+        L"Set-Content -LiteralPath '" +
+        child_pid_file.wstring() + L"' -Value $p.Id; Wait-Process -Id $p.Id";
+    std::wstring command =
+        L"\"" + powershell.wstring() +
+        L"\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" +
+        script + L"\"";
+    std::vector<wchar_t> mutable_command(command.begin(), command.end());
+    mutable_command.push_back(L'\0');
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION root_process{};
+    Check(CreateProcessW(
+              powershell.c_str(), mutable_command.data(), nullptr, nullptr,
+              FALSE, 0, nullptr, temp.c_str(), &startup, &root_process) != FALSE,
+          "process tree test root starts");
+    rs::WriteUtf8Atomic(root_pid_file,
+                        std::to_string(root_process.dwProcessId));
+    const DWORD child_pid = WaitForPidFile(child_pid_file);
+    Check(child_pid != 0, "process tree child PID captured");
+    Check(rs::ProcessManager::IsProcessIdPresent(child_pid),
+          "process tree child starts");
+
+    Check(TerminateProcess(root_process.hProcess, 1) != FALSE,
+          "process tree root exits before cleanup");
+    WaitForSingleObject(root_process.hProcess, 5000);
+    CloseHandle(root_process.hThread);
+    CloseHandle(root_process.hProcess);
+    Check(WaitForProcessState(root_process.dwProcessId, false),
+          "process tree root is gone");
+    Check(rs::ProcessManager::IsProcessIdPresent(child_pid),
+          "orphaned child remains before cleanup");
+
+    Check(rs::ProcessManager::TerminateTree(root_process.dwProcessId),
+          "orphaned process tree terminated");
+    Check(WaitForProcessState(child_pid, false),
+          "orphaned child is gone after cleanup");
 
     std::filesystem::remove_all(temp, ec);
     std::cout << "core tests passed\n";
