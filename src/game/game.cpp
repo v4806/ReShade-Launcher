@@ -89,22 +89,99 @@ bool IsDescendant(DWORD child, DWORD parent) {
 }
 
 std::vector<DWORD> SnapshotProcessTree(DWORD root) {
-    std::vector<DWORD> result;
+    std::unordered_map<DWORD, std::vector<DWORD>> children;
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) {
-        return result;
+        return {};
     }
     PROCESSENTRY32W entry{};
     entry.dwSize = sizeof(entry);
     if (Process32FirstW(snapshot, &entry)) {
         do {
-            if (entry.th32ProcessID == root || IsDescendant(entry.th32ProcessID, root)) {
-                result.push_back(entry.th32ProcessID);
-            }
+            children[entry.th32ParentProcessID].push_back(entry.th32ProcessID);
         } while (Process32NextW(snapshot, &entry));
     }
     CloseHandle(snapshot);
+
+    std::vector<DWORD> result;
+    std::vector<DWORD> pending{root};
+    std::unordered_set<DWORD> seen{root};
+    while (!pending.empty()) {
+        const DWORD current = pending.back();
+        pending.pop_back();
+        result.push_back(current);
+        const auto found = children.find(current);
+        if (found == children.end()) continue;
+        for (DWORD child : found->second) {
+            if (seen.insert(child).second) pending.push_back(child);
+        }
+    }
     return result;
+}
+
+void AddUniquePids(std::vector<DWORD>* target,
+                   const std::vector<DWORD>& values) {
+    if (!target) return;
+    for (DWORD pid : values) {
+        if (pid != 0 && pid != GetCurrentProcessId() &&
+            std::find(target->begin(), target->end(), pid) == target->end()) {
+            target->push_back(pid);
+        }
+    }
+}
+
+HANDLE CreateLaunchJob(std::string* error) {
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (!job) {
+        if (error) {
+            *error = "Cannot create process job: " +
+                     WideToUtf8(FormatLastError());
+        }
+        return nullptr;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+                                 &limits, sizeof(limits))) {
+        if (error) {
+            *error = "Cannot configure process job: " +
+                     WideToUtf8(FormatLastError());
+        }
+        CloseHandle(job);
+        return nullptr;
+    }
+    return job;
+}
+
+bool AssignToLaunchJob(HANDLE job, HANDLE process, std::string* error) {
+    if (!AssignProcessToJobObject(job, process)) {
+        if (error) {
+            *error = "Cannot add process to job: " +
+                     WideToUtf8(FormatLastError());
+        }
+        return false;
+    }
+    return true;
+}
+
+std::vector<DWORD> QueryJobPids(HANDLE job) {
+    constexpr size_t kMaximumPids = 4096;
+    constexpr size_t kHeader =
+        offsetof(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+    std::vector<BYTE> buffer(kHeader + sizeof(ULONG_PTR) * kMaximumPids);
+    auto* list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST*>(buffer.data());
+    if (!QueryInformationJobObject(job, JobObjectBasicProcessIdList, list,
+                                   static_cast<DWORD>(buffer.size()), nullptr)) {
+        return {};
+    }
+    const size_t count = std::min<size_t>(list->NumberOfProcessIdsInList,
+                                          kMaximumPids);
+    std::vector<DWORD> pids;
+    pids.reserve(count);
+    for (size_t index = 0; index < count; ++index) {
+        pids.push_back(static_cast<DWORD>(list->ProcessIdList[index]));
+    }
+    return pids;
 }
 
 enum class ModuleVisibility {
@@ -248,45 +325,41 @@ bool TerminateProcessTrees(const std::vector<DWORD>& pids) {
         tree.insert(root);
         tree.insert(descendants.begin(), descendants.end());
     }
-    for (auto it = tree.rbegin(); it != tree.rend(); ++it) {
-        if (*it == GetCurrentProcessId()) continue;
-        HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, *it);
+    bool ok = true;
+    for (DWORD pid : tree) {
+        if (pid == GetCurrentProcessId()) continue;
+        HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
         if (process) {
-            TerminateProcess(process, 1);
+            if (!TerminateProcess(process, 1) &&
+                ProcessManager::IsProcessIdPresent(pid)) {
+                ok = false;
+            }
             CloseHandle(process);
         }
     }
-
-    for (int attempt = 0; attempt < 25; ++attempt) {
-        bool running = false;
-        for (DWORD pid : tree) {
-            if (ProcessManager::IsProcessIdPresent(pid)) {
-                running = true;
-                break;
-            }
-        }
-        if (!running) return true;
-        Sleep(40);
-    }
-    return false;
+    return ok;
 }
 
 }  // namespace
 
 LaunchSession::LaunchSession(LaunchSession&& other) noexcept
-    : process(other.process), root_pid(other.root_pid), target_pid(other.target_pid),
+    : process(other.process), job(other.job), root_pid(other.root_pid),
+      target_pid(other.target_pid),
       extra_pids(std::move(other.extra_pids)) {
     other.process = nullptr;
+    other.job = nullptr;
 }
 
 LaunchSession& LaunchSession::operator=(LaunchSession&& other) noexcept {
     if (this != &other) {
         Close();
         process = other.process;
+        job = other.job;
         root_pid = other.root_pid;
         target_pid = other.target_pid;
         extra_pids = std::move(other.extra_pids);
         other.process = nullptr;
+        other.job = nullptr;
     }
     return *this;
 }
@@ -294,10 +367,19 @@ LaunchSession& LaunchSession::operator=(LaunchSession&& other) noexcept {
 LaunchSession::~LaunchSession() { Close(); }
 
 void LaunchSession::Close() {
+    if (job) {
+        CloseHandle(job);
+        job = nullptr;
+    }
     if (process) {
         CloseHandle(process);
         process = nullptr;
     }
+}
+
+bool LaunchSession::Terminate() {
+    if (!job) return false;
+    return TerminateJobObject(job, 1) != FALSE;
 }
 
 Injector::Injector(const std::filesystem::path& dll) {
@@ -507,6 +589,7 @@ bool ProcessManager::InjectAndVerify(
 
 bool ProcessManager::RunPreLaunch(const Json& config,
                                   const std::filesystem::path& launch_program,
+                                  HANDLE job,
                                   std::vector<DWORD>* process_tree,
                                   LogCallback log) const {
     if (process_tree) process_tree->clear();
@@ -520,9 +603,26 @@ bool ProcessManager::RunPreLaunch(const Json& config,
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
     if (!CreateProcessW(nullptr, command_line.data(), nullptr, nullptr, FALSE,
-                        kCreateNoWindow | kCreateUnicodeEnvironment, nullptr,
+                        kCreateSuspended | kCreateNoWindow |
+                            kCreateUnicodeEnvironment,
+                        nullptr,
                         launch_program.parent_path().c_str(), &startup, &process)) {
         if (log) log("Pre-launch command failed: " + WideToUtf8(FormatLastError()));
+        return false;
+    }
+    std::string job_error;
+    if (!AssignToLaunchJob(job, process.hProcess, &job_error)) {
+        if (log) log("Pre-launch process tracking failed: " + job_error);
+        TerminateProcess(process.hProcess, 1);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        return false;
+    }
+    if (ResumeThread(process.hThread) == static_cast<DWORD>(-1)) {
+        if (log) log("Cannot resume pre-launch process: " + WideToUtf8(FormatLastError()));
+        TerminateProcess(process.hProcess, 1);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
         return false;
     }
 
@@ -651,9 +751,15 @@ LaunchResult ProcessManager::Launch(const Json& config, LogCallback log) {
         return {LaunchSession{}, "launch_program not found: " +
                                      WideToUtf8(launch_program.wstring())};
     }
+    std::string job_error;
+    HANDLE job = CreateLaunchJob(&job_error);
+    if (!job) return {LaunchSession{}, job_error};
+
     std::vector<DWORD> pre_launch_pids;
-    if (!RunPreLaunch(config, launch_program, &pre_launch_pids, log)) {
+    if (!RunPreLaunch(config, launch_program, job, &pre_launch_pids, log)) {
+        TerminateJobObject(job, 1);
         TerminateProcessTrees(pre_launch_pids);
+        CloseHandle(job);
         return {LaunchSession{}, "pre-launch command failed"};
     }
 
@@ -673,9 +779,20 @@ LaunchResult ProcessManager::Launch(const Json& config, LogCallback log) {
     if (!CreateProcessW(launch_program.c_str(), command.data(), nullptr, nullptr, FALSE,
                         kCreateSuspended | kCreateUnicodeEnvironment, nullptr,
                         launch_program.parent_path().c_str(), &startup, &process)) {
+        TerminateJobObject(job, 1);
         TerminateProcessTrees(pre_launch_pids);
+        CloseHandle(job);
         return {LaunchSession{}, "CreateProcessW failed: " +
                                      WideToUtf8(FormatLastError())};
+    }
+    std::string tracking_error;
+    if (!AssignToLaunchJob(job, process.hProcess, &tracking_error)) {
+        TerminateProcess(process.hProcess, 1);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        TerminateJobObject(job, 1);
+        CloseHandle(job);
+        return {LaunchSession{}, tracking_error};
     }
 
     Injector injector(injector_path);
@@ -683,7 +800,9 @@ LaunchResult ProcessManager::Launch(const Json& config, LogCallback log) {
         TerminateProcess(process.hProcess, 1);
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
+        TerminateJobObject(job, 1);
         TerminateProcessTrees(pre_launch_pids);
+        CloseHandle(job);
         return {LaunchSession{}, "failed to load 3dmloader.dll"};
     }
 
@@ -704,7 +823,9 @@ LaunchResult ProcessManager::Launch(const Json& config, LogCallback log) {
                 TerminateProcess(process.hProcess, 1);
                 CloseHandle(process.hThread);
                 CloseHandle(process.hProcess);
+                TerminateJobObject(job, 1);
                 TerminateProcessTrees(pre_launch_pids);
+                CloseHandle(job);
                 return {LaunchSession{}, "Cannot update d3dx.ini for the target game"};
             }
             break;
@@ -761,13 +882,20 @@ LaunchResult ProcessManager::Launch(const Json& config, LogCallback log) {
     if (!injection_error.empty()) {
         TerminateProcess(process.hProcess, 1);
         CloseHandle(process.hProcess);
+        TerminateJobObject(job, 1);
         if (target_pid != process.dwProcessId) {
             TerminateProcessTrees({target_pid});
         }
         TerminateProcessTrees(pre_launch_pids);
+        CloseHandle(job);
         return {LaunchSession{}, injection_error};
     }
-    return {LaunchSession(process.hProcess, process.dwProcessId, target_pid,
+    AddUniquePids(&pre_launch_pids, QueryJobPids(job));
+    if (log) {
+        log("Tracked " + std::to_string(pre_launch_pids.size() + 1) +
+            " process IDs in launch job");
+    }
+    return {LaunchSession(process.hProcess, job, process.dwProcessId, target_pid,
                           std::move(pre_launch_pids)),
             {}};
 }

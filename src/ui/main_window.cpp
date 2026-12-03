@@ -383,15 +383,6 @@ HICON CreateGameRunningTrayIcon(HICON base_icon, UINT size) {
     return result;
 }
 
-std::vector<DWORD> LaunchSessionProcessRoots(const LaunchSession& session) {
-    std::vector<DWORD> roots;
-    if (session.target_pid) roots.push_back(session.target_pid);
-    if (session.root_pid) roots.push_back(session.root_pid);
-    roots.insert(roots.end(), session.extra_pids.begin(),
-                 session.extra_pids.end());
-    return roots;
-}
-
 ID2D1Bitmap* LoadIconBitmap(IWICImagingFactory* wic_factory,
                             ID2D1RenderTarget* render_target,
                             const std::filesystem::path& path, UINT size) {
@@ -2608,8 +2599,7 @@ void MainWindow::StartLaunch(bool shortcut) {
         if (!PostMessageW(window, kLaunchDone, 0,
                           reinterpret_cast<LPARAM>(payload))) {
             if (payload->session.Valid()) {
-                ProcessManager::TerminateTrees(
-                    LaunchSessionProcessRoots(payload->session));
+                payload->session.Terminate();
             }
             delete payload;
         }
@@ -2621,8 +2611,7 @@ void MainWindow::OnLaunchFinished(LaunchPayload* payload) {
     if (!payload) return;
     if (payload->launch_id != active_launch_id_) {
         if (payload->session.Valid()) {
-            ProcessManager::TerminateTrees(
-                LaunchSessionProcessRoots(payload->session));
+            payload->session.Terminate();
         }
         return;
     }
@@ -2656,10 +2645,18 @@ void MainWindow::OnLaunchFinished(LaunchPayload* payload) {
     }
     if (wait_handle) {
         poll_target_exit_ = false;
+        HANDLE wait_job = nullptr;
+        DuplicateHandle(GetCurrentProcess(), active_session_->job,
+                        GetCurrentProcess(), &wait_job,
+                        JOB_OBJECT_TERMINATE, FALSE, 0);
         const std::uint64_t launch_id = active_launch_id_;
         HWND window = hwnd_;
-        wait_thread_ = std::thread([wait_handle, launch_id, window] {
+        wait_thread_ = std::thread([wait_handle, wait_job, launch_id, window] {
             WaitForSingleObject(wait_handle, INFINITE);
+            if (wait_job) {
+                TerminateJobObject(wait_job, 1);
+                CloseHandle(wait_job);
+            }
             CloseHandle(wait_handle);
             PostMessageW(window, kGameExited,
                          static_cast<WPARAM>(launch_id), 0);
@@ -2711,8 +2708,7 @@ void MainWindow::StopActiveSession() {
         return;
     }
     center_stop_ = true;
-    ProcessManager::TerminateTrees(
-        LaunchSessionProcessRoots(*active_session_));
+    active_session_->Terminate();
     active_session_.reset();
     active_launch_id_ = 0;
     poll_target_exit_ = false;

@@ -26,14 +26,15 @@ struct InjectionPlan {
 
 struct LaunchSession {
     HANDLE process = nullptr;
+    HANDLE job = nullptr;
     DWORD root_pid = 0;
     DWORD target_pid = 0;
     std::vector<DWORD> extra_pids;
 
     LaunchSession() = default;
-    LaunchSession(HANDLE process_handle, DWORD root, DWORD target,
+    LaunchSession(HANDLE process_handle, HANDLE job_handle, DWORD root, DWORD target,
                   std::vector<DWORD> extra = {})
-        : process(process_handle), root_pid(root), target_pid(target),
+        : process(process_handle), job(job_handle), root_pid(root), target_pid(target),
           extra_pids(std::move(extra)) {}
     LaunchSession(const LaunchSession&) = delete;
     LaunchSession& operator=(const LaunchSession&) = delete;
@@ -41,7 +42,10 @@ struct LaunchSession {
     LaunchSession& operator=(LaunchSession&& other) noexcept;
     ~LaunchSession();
 
-    bool Valid() const { return process != nullptr && root_pid != 0; }
+    bool Valid() const {
+        return process != nullptr && job != nullptr && root_pid != 0;
+    }
+    bool Terminate();
     void Close();
 };
 
@@ -118,6 +122,7 @@ private:
                               int timeout_seconds) const;
     bool RunPreLaunch(const Json& config,
                       const std::filesystem::path& launch_program,
+                      HANDLE job,
                       std::vector<DWORD>* process_tree,
                       LogCallback log) const;
 

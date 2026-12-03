@@ -1,6 +1,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -543,6 +544,66 @@ int wmain(int argc, wchar_t** argv) {
           "orphaned process tree terminated");
     Check(WaitForProcessState(child_pid, false),
           "orphaned child is gone after cleanup");
+
+    const auto job_root_pid_file = temp / L"process-job-root.pid";
+    const auto job_child_pid_file = temp / L"process-job-child.pid";
+    const std::wstring job_script =
+        L"$p = Start-Process -FilePath '" + powershell.wstring() +
+        L"' -ArgumentList '-NoProfile','-NonInteractive','-Command',"
+        L"'Start-Sleep -Seconds 30' -WindowStyle Hidden -PassThru; "
+        L"Set-Content -LiteralPath '" +
+        job_child_pid_file.wstring() + L"' -Value $p.Id; Wait-Process -Id $p.Id";
+    std::wstring job_command =
+        L"\"" + powershell.wstring() +
+        L"\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" +
+        job_script + L"\"";
+    std::vector<wchar_t> mutable_job_command(job_command.begin(), job_command.end());
+    mutable_job_command.push_back(L'\0');
+    PROCESS_INFORMATION job_root_process{};
+    Check(CreateProcessW(
+              powershell.c_str(), mutable_job_command.data(), nullptr, nullptr,
+              FALSE, CREATE_SUSPENDED, nullptr, temp.c_str(), &startup,
+              &job_root_process) != FALSE,
+          "process job root starts suspended");
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    Check(job != nullptr, "process job created");
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION job_limits{};
+    job_limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    Check(SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+                                  &job_limits, sizeof(job_limits)) != FALSE,
+          "process job limits configured");
+    Check(AssignProcessToJobObject(job, job_root_process.hProcess) != FALSE,
+          "process job root assigned before resume");
+    rs::WriteUtf8Atomic(job_root_pid_file,
+                        std::to_string(job_root_process.dwProcessId));
+    Check(ResumeThread(job_root_process.hThread) != static_cast<DWORD>(-1),
+          "process job root resumes");
+    CloseHandle(job_root_process.hThread);
+    const DWORD job_child_pid = WaitForPidFile(job_child_pid_file);
+    Check(job_child_pid != 0, "process job child PID captured");
+    Check(rs::ProcessManager::IsProcessIdPresent(job_child_pid),
+          "process job child starts");
+
+    Check(TerminateProcess(job_root_process.hProcess, 1) != FALSE,
+          "process job root exits before job cleanup");
+    WaitForSingleObject(job_root_process.hProcess, 5000);
+    Check(WaitForProcessState(job_root_process.dwProcessId, false),
+          "process job root is gone");
+    Check(rs::ProcessManager::IsProcessIdPresent(job_child_pid),
+          "process job child remains after root exit");
+
+    rs::LaunchSession job_session(
+        job_root_process.hProcess, job, job_root_process.dwProcessId,
+        job_root_process.dwProcessId, {job_child_pid});
+    Check(job_session.Valid(), "process job session is valid");
+    const auto job_termination_started = std::chrono::steady_clock::now();
+    Check(job_session.Terminate(), "process job termination succeeds");
+    Check(WaitForProcessState(job_child_pid, false),
+          "process job child is gone after termination");
+    Check(std::chrono::steady_clock::now() - job_termination_started <
+              std::chrono::seconds(1),
+          "process job termination completes within one second");
 
     std::filesystem::remove_all(temp, ec);
     std::cout << "core tests passed\n";
