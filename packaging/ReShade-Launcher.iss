@@ -2,7 +2,7 @@
 
 #define MyAppName "ReShade Launcher"
 #ifndef MyAppVersion
-#define MyAppVersion "3.1.0"
+#define MyAppVersion "3.1.1"
 #endif
 #define MyAppURL "https://github.com/v4806/ReShade-Launcher/tree/main"
 #define MyAppExeName "ReShade Launcher Build.exe"
@@ -111,7 +111,11 @@ Name: "{app}\MOD_loader"
 
 [Files]
 ; Program payload: these files are always replaced on upgrade.
-Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Default Presets and active lite shaders are installed only when absent, so
+; upgrades do not overwrite user-modified presets or shader files.
+Source: "{#MySourceDir}\*"; DestDir: "{app}"; Excludes: "ReShade\Presets\*,ReShade\reshade_shaders\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#MySourceDir}\ReShade\Presets\*"; DestDir: "{app}\ReShade\Presets"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs
+Source: "{#MySourceDir}\ReShade\reshade_shaders\*"; DestDir: "{app}\ReShade\reshade_shaders"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs
 
 ; Installation help is selected by the setup language.
 Source: "{#MySourceDir}\README\instructions_chs.txt"; DestDir: "{app}\README"; DestName: "instructions.txt"; Languages: chinesesimp; Flags: ignoreversion

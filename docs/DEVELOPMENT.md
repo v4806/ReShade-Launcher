@@ -144,14 +144,14 @@ ReShade64.dll -> d3d11_path/内置加载器 -> dll_files 原顺序
 
 ### 4.4 ReShade 与 ShaderPackManager
 
-当前发布包不预置激活的 Presets 或 `reshade_shaders` 文件；内置游戏补丁 Addon 会随包提供。启动器提供：
+当前发布包预置 `focus.ini`、`focus2.ini` 和精简 `reshade_shaders` Shader/贴图文件；内置游戏补丁 Addon 也会随包提供。启动器提供：
 
 - lite 包：按 Presets 引用关系计算出的 Shader 和纹理依赖闭包。
 - full 包：完整 Shader 和纹理集合。
 - `full.json`：完整包总大小、总哈希和分片信息。
 - `pack.json`：Shader ZIP 内每个文件的路径、大小和 SHA-256。
 
-首次 ReShade 启动时，`ReShadePresetService` 会在已有 Presets 的情况下，把根目录的 `.ini` 预设复制到 `ReShade/Presets/<游戏名>/`，并写入对应的 `PresetPath`。已有游戏预设目录不会被覆盖；Presets 根目录不存在时也不会强制生成默认内容。
+首次 ReShade 启动时，`ReShadePresetService` 会把根目录的 `.ini` 预设复制到 `ReShade/Presets/<游戏名>/`，并写入对应的 `PresetPath`。已有游戏预设目录不会被覆盖；Presets 根目录缺失时不会强制生成用户目录。安装器对默认预设和默认 `reshade_shaders` 使用“仅在文件不存在时安装”规则，避免升级覆盖用户修改。
 
 Shader 切换使用：
 
@@ -476,8 +476,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build_release.ps1
 预期产物：
 
 ```text
-dist\release\ReShade-Launcher-installer-v3.1.0.exe
-dist\release\ReShade-Launcher-portable-v3.1.0.zip
+dist\release\ReShade-Launcher-installer-v3.1.1.exe
+dist\release\ReShade-Launcher-portable-v3.1.1.zip
 ```
 
 `dist\release` 只应包含安装器和便携包，不应包含完整 Shader 源、用户配置或 Mods。
@@ -488,7 +488,7 @@ dist\release\ReShade-Launcher-portable-v3.1.0.zip
 
 ```powershell
 & 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' `
-  "/DMyAppVersion=3.1.0" `
+  "/DMyAppVersion=3.1.1" `
   .\packaging\ReShade-Launcher.iss
 ```
 
@@ -506,7 +506,7 @@ dist\release\ReShade-Launcher-portable-v3.1.0.zip
 
 ```powershell
 python .\tools\verify_online_release.py `
-  --tag v3.1.0 `
+  --tag v3.1.1 `
   --release-dir .\dist\release `
   --payload-version .\version.json `
   --full-descriptor .\shader-packs\full.json `
@@ -528,7 +528,7 @@ python .\tools\verify_online_release.py `
 完成打包后，可以只替换本机安装，不访问 GitHub、不上传任何 Release：
 
 ```powershell
-& '.\dist\release\ReShade-Launcher-installer-v3.1.0.exe' `
+& '.\dist\release\ReShade-Launcher-installer-v3.1.1.exe' `
   /VERYSILENT /SUPPRESSMSGBOXES /NORESTART `
   /DIR="D:\ReShade Launcher"
 ```
@@ -541,8 +541,8 @@ python .\tools\verify_online_release.py `
 
 ```powershell
 .\tools\publish_release.ps1 `
-  -Tag v3.1.0 `
-  -NotesFile .\docs\releases\v3.1.0.md
+  -Tag v3.1.1 `
+  -NotesFile .\docs\releases\v3.1.1.md
 ```
 
 脚本会读取 `GH_TOKEN`、`GITHUB_TOKEN` 或 Git 凭据，创建/复用 draft Release，上传资产，校验大小和 digest，再发布。

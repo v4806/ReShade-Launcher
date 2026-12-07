@@ -472,6 +472,16 @@ Copy-Tree `
     -Source (Join-Path $root "ReShade\Addons") `
     -Destination (Join-Path $stageDir "ReShade\Addons")
 
+$defaultPresetDir = Join-Path $stageDir "ReShade\Presets"
+New-Item -ItemType Directory -Path $defaultPresetDir -Force | Out-Null
+foreach ($presetName in @("focus.ini", "focus2.ini")) {
+    $presetSource = Join-Path $root "ReShade\Presets\$presetName"
+    if (-not (Test-Path -LiteralPath $presetSource -PathType Leaf)) {
+        throw "Required default ReShade preset was not found: $presetSource"
+    }
+    Copy-Item -LiteralPath $presetSource -Destination $defaultPresetDir -Force
+}
+
 Copy-Tree `
     -Source (Join-Path $root "README") `
     -Destination (Join-Path $stageDir "README")
@@ -479,9 +489,7 @@ Copy-Tree `
 $protectedStagePaths = @(
     "launch_config",
     "custom_data",
-    "ReShade\reshade_config",
-    "ReShade\Presets",
-    "ReShade\reshade_shaders"
+    "ReShade\reshade_config"
 )
 foreach ($relativePath in $protectedStagePaths) {
     $protectedPath = Join-Path $stageDir $relativePath
@@ -493,6 +501,12 @@ foreach ($relativePath in @("ReShade\Shaders", "ReShade\Textures", "ReShade\full
     $unwantedPath = Join-Path $stageDir $relativePath
     if (Test-Path -LiteralPath $unwantedPath) {
         throw "Program payload unexpectedly contains non-lite shader content: $unwantedPath"
+    }
+}
+foreach ($presetName in @("focus.ini", "focus2.ini")) {
+    $presetPath = Join-Path $stageDir "ReShade\Presets\$presetName"
+    if (-not (Test-Path -LiteralPath $presetPath -PathType Leaf)) {
+        throw "Program payload is missing default preset: $presetPath"
     }
 }
 if (Test-Path -LiteralPath (Join-Path $stageDir "MOD_loader")) {
@@ -543,6 +557,19 @@ foreach ($shaderPackName in @("lite.zip", "full.zip")) {
     if ((Get-Item -LiteralPath $shaderPackPath).Length -eq 0) {
         throw "Shader pack is empty: $shaderPackPath"
     }
+}
+
+$defaultShaderDir = Join-Path $stageDir "ReShade\reshade_shaders"
+New-Item -ItemType Directory -Path $defaultShaderDir -Force | Out-Null
+Expand-ZipEntries `
+    -ZipPath (Join-Path $shaderBuildDir "lite.zip") `
+    -Destination $defaultShaderDir `
+    -Exclude @("pack.json")
+
+$liteShaderFiles = @(Get-ChildItem -LiteralPath (Join-Path $stageDir "ReShade\reshade_shaders\Shaders") -Recurse -File -ErrorAction SilentlyContinue)
+$liteTextureFiles = @(Get-ChildItem -LiteralPath (Join-Path $stageDir "ReShade\reshade_shaders\Textures") -Recurse -File -ErrorAction SilentlyContinue)
+if ($liteShaderFiles.Count -eq 0 -or $liteTextureFiles.Count -eq 0) {
+    throw "Program payload does not contain the default lite shader files and textures."
 }
 
 foreach ($manifestName in @("lite-manifest.json", "full-manifest.json")) {
@@ -658,17 +685,6 @@ try {
         }
     }
 
-    foreach ($contentRoot in @(
-        "ReShade/Presets/",
-        "ReShade/reshade_shaders/"
-    )) {
-        $contentEntry = $portableEntries |
-            Where-Object { $_.StartsWith($contentRoot, [StringComparison]::OrdinalIgnoreCase) } |
-            Select-Object -First 1
-        if ($contentEntry) {
-            throw "Portable ZIP contains built-in runtime content: $contentEntry"
-        }
-    }
     foreach ($forbiddenEntry in @(
         "shader-packs/full.zip",
         "ReShade/reshade_shaders/full.zip"
