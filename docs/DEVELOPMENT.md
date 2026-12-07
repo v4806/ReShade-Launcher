@@ -476,8 +476,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build_release.ps1
 预期产物：
 
 ```text
-dist\release\ReShade-Launcher-installer-v3.0.0.exe
-dist\release\ReShade-Launcher-portable-v3.0.0.zip
+dist\release\ReShade-Launcher-installer-v3.1.0.exe
+dist\release\ReShade-Launcher-portable-v3.1.0.zip
 ```
 
 `dist\release` 只应包含安装器和便携包，不应包含完整 Shader 源、用户配置或 Mods。
@@ -488,7 +488,7 @@ dist\release\ReShade-Launcher-portable-v3.0.0.zip
 
 ```powershell
 & 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' `
-  "/DMyAppVersion=3.0.0" `
+  "/DMyAppVersion=3.1.0" `
   .\packaging\ReShade-Launcher.iss
 ```
 
@@ -506,7 +506,7 @@ dist\release\ReShade-Launcher-portable-v3.0.0.zip
 
 ```powershell
 python .\tools\verify_online_release.py `
-  --tag v3.0.0 `
+  --tag v3.1.0 `
   --release-dir .\dist\release `
   --payload-version .\version.json `
   --full-descriptor .\shader-packs\full.json `
@@ -518,18 +518,17 @@ python .\tools\verify_online_release.py `
 - Release 是否已经发布，且资产名只有安装器和便携包。
 - Release 资产大小和 SHA-256。
 - 最新 Release tag。
-- 4 个 Mod loader ZIP。
+- 6 个 Mod loader ZIP。
 - 完整 Shader 包分片和拼接结果。
 - 旧版更新清单格式。
 
-当前工作区有一个需要注意的版本同步问题：`tools/verify_online_release.py` 仍检查旧版清单是否有 10 个项目，而当前生成器和 `update_manifest.json` 只有 7 个项目。发布前应先统一这两处的项目数量检查。
 
 ### 9.4 本机安装（不发布）
 
 完成打包后，可以只替换本机安装，不访问 GitHub、不上传任何 Release：
 
 ```powershell
-& '.\dist\release\ReShade-Launcher-installer-v3.0.0.exe' `
+& '.\dist\release\ReShade-Launcher-installer-v3.1.0.exe' `
   /VERYSILENT /SUPPRESSMSGBOXES /NORESTART `
   /DIR="D:\ReShade Launcher"
 ```
@@ -542,8 +541,8 @@ python .\tools\verify_online_release.py `
 
 ```powershell
 .\tools\publish_release.ps1 `
-  -Tag v3.0.0 `
-  -NotesFile .\docs\releases\v3.0.0.md
+  -Tag v3.1.0 `
+  -NotesFile .\docs\releases\v3.1.0.md
 ```
 
 脚本会读取 `GH_TOKEN`、`GITHUB_TOKEN` 或 Git 凭据，创建/复用 draft Release，上传资产，校验大小和 digest，再发布。

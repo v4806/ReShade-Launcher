@@ -13,10 +13,12 @@ from pathlib import Path
 
 
 KNOWN_MOD_LOADERS = (
-    "AzurPromilia.zip",
-    "Client-Win64-Shipping.zip",
-    "Endfield.zip",
-    "ZenlessZoneZero.zip",
+    "APMI.zip",
+    "GIMI.zip",
+    "SRMI.zip",
+    "ZZMI.zip",
+    "WWMI.zip",
+    "EFMI.zip",
 )
 
 
@@ -190,7 +192,7 @@ def main() -> int:
     manifest = fetch_json(manifest_url)
     if manifest.get("schema_version") != 1:
         raise RuntimeError("Legacy update manifest schema is invalid")
-    if len(manifest.get("items", [])) != 10:
+    if len(manifest.get("items", [])) != 7:
         raise RuntimeError("Legacy update manifest item count is invalid")
     print("Legacy v2 update manifest OK")
 
