@@ -153,6 +153,7 @@ set(WINDOWS_DEPENDENCIES
     uuid
     user32
     gdi32
+    gdiplus
 )
 
 add_library(

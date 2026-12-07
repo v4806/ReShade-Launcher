@@ -59,6 +59,7 @@ private:
         ConfigEdit,
         ConfigShortcut,
         XXMIGame,
+        GamePreset,
         ModeXXMI,
         ModeBuiltin,
         ModeGame,
@@ -92,6 +93,7 @@ private:
 
     struct XXMIGameOption {
         std::string exe;
+        std::string module;
         std::string name_key;
     };
 
@@ -99,7 +101,19 @@ private:
         std::filesystem::path xxmi_exe;
         std::filesystem::path game_exe;
         std::string game_exe_name;
+        std::string module;
         std::string display_name;
+        std::vector<XXMIGameCandidate> candidates;
+    };
+
+    struct GamePresetScanPayload {
+        Action mode = Action::None;
+        GamePresetDefinition preset;
+        std::vector<XXMIGameCandidate> candidates;
+    };
+
+    struct XXMILauncherScanPayload {
+        std::vector<XXMILauncherCandidate> candidates;
     };
 
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam,
@@ -140,6 +154,19 @@ private:
     void OpenXXMIGameSelection(const std::filesystem::path& xxmi_exe);
     void BeginXXMIScan(const XXMIGameOption& game);
     void OnXXMIScanFinished(XXMIScanPayload* payload);
+    void BeginXXMILauncherScan();
+    void OnXXMILauncherScanFinished(XXMILauncherScanPayload* payload);
+    void ContinueXXMILauncherSelection(const std::filesystem::path& selected_exe);
+    void OpenGamePresetSelection(Action mode);
+    void BeginGamePresetScan(Action mode, const GamePresetDefinition& preset);
+    void OnGamePresetScanFinished(GamePresetScanPayload* payload);
+    void ContinueGamePresetTarget(
+        Action mode, const GamePresetDefinition& preset,
+        const std::filesystem::path& selected_exe);
+    void CreatePresetProfile(
+        Action mode, const GamePresetTarget& target,
+        const GamePresetDefinition& preset,
+        const std::vector<std::filesystem::path>& dlls = {});
     void EditSelectedProfile();
     void ToggleShaderMode();
     void StartModPreset(const std::filesystem::path& mods_directory = {});
@@ -183,11 +210,14 @@ private:
     ShaderPackManager::Mode shader_mode_ = ShaderPackManager::Mode::Unknown;
     std::vector<LaunchProfile> profiles_;
     std::vector<XXMIGameOption> xxmi_games_;
+    std::vector<GamePresetDefinition> game_presets_;
     std::filesystem::path pending_xxmi_exe_;
+    Action pending_game_preset_mode_ = Action::None;
     int selected_index_ = -1;
     bool config_menu_open_ = false;
     bool mode_menu_open_ = false;
     bool xxmi_menu_open_ = false;
+    bool game_preset_menu_open_ = false;
     bool mode_reshade_enabled_ = true;
     bool busy_ = false;
     bool mod_preset_running_ = false;
@@ -207,8 +237,14 @@ private:
     std::wstring background_path_;
     std::atomic_bool center_stop_{false};
     std::atomic_bool xxmi_scan_cancel_{false};
+    std::atomic_bool game_preset_scan_cancel_{false};
+    std::atomic_bool xxmi_launcher_scan_cancel_{false};
+    bool game_preset_scanning_ = false;
+    bool xxmi_launcher_scanning_ = false;
     std::thread center_thread_;
     std::thread xxmi_scan_thread_;
+    std::thread game_preset_scan_thread_;
+    std::thread xxmi_launcher_scan_thread_;
     std::optional<LaunchSession> active_session_;
     std::thread wait_thread_;
     bool poll_target_exit_ = false;

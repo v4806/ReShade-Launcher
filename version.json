@@ -66,45 +66,287 @@
     ],
     "builtin_mod_loaders": [
         {
-            "folder_name": "AzurPromilia",
+            "folder_name": "APMI",
             "display_name": "蓝色星原",
             "exe_names": [
                 "AzurPromilia.exe"
             ],
-            "download_url": "https://raw.githubusercontent.com/v4806/ReShade-Launcher/main/mod-loaders/AzurPromilia.zip",
+            "download_url": "https://raw.githubusercontent.com/v4806/ReShade-Launcher/main/mod-loaders/APMI.zip",
             "size": 3465485,
             "sha256": "ca3b5e38944ec222aa31582e18cbf050414b506942abef1cf5a489cd71f75eaa"
         },
         {
-            "folder_name": "Client-Win64-Shipping",
-            "display_name": "鸣潮",
+            "folder_name": "GIMI",
+            "display_name": "原神",
             "exe_names": [
-                "Client-Win64-Shipping.exe"
+                "YuanShen.exe",
+                "GenshinImpact.exe"
             ],
-            "download_url": "https://raw.githubusercontent.com/v4806/ReShade-Launcher/main/mod-loaders/Client-Win64-Shipping.zip",
-            "size": 3376005,
-            "sha256": "62028908032c0fd6efa213d876e106bfb5d229a8e5cea4ec8c80981bdc08c376"
+            "download_url": "https://raw.githubusercontent.com/v4806/ReShade-Launcher/main/mod-loaders/GIMI.zip",
+            "size": 3951191,
+            "sha256": "dd6d9503ba915bc38896955365f4b1b495104dca04e3c307973b82bfb1eea21b"
         },
         {
-            "folder_name": "Endfield",
-            "display_name": "明日方舟：终末地",
+            "folder_name": "SRMI",
+            "display_name": "崩坏：星穹铁道",
             "exe_names": [
-                "Endfield.exe"
+                "StarRail.exe"
             ],
-            "download_url": "https://raw.githubusercontent.com/v4806/ReShade-Launcher/main/mod-loaders/Endfield.zip",
-            "size": 3423330,
-            "sha256": "2789bac886adaf82835eac2f6058e7b0b459983aaf7cc514d24bda62a9ed659b"
+            "download_url": "https://raw.githubusercontent.com/v4806/ReShade-Launcher/main/mod-loaders/SRMI.zip",
+            "size": 3374505,
+            "sha256": "54a931c67b18a986bbda3989fb49fee5d6ac979c311fd5a6bcdac4f8bd92c22f"
         },
         {
-            "folder_name": "ZenlessZoneZero",
+            "folder_name": "ZZMI",
             "display_name": "绝区零",
             "exe_names": [
                 "ZenlessZoneZero.exe",
                 "ZenlessZoneZeroBeta.exe"
             ],
-            "download_url": "https://raw.githubusercontent.com/v4806/ReShade-Launcher/main/mod-loaders/ZenlessZoneZero.zip",
-            "size": 3884245,
-            "sha256": "b7839b851e74e9ace3b6239e1cd0a70b584943e902e1084cf6baf9c7a5d02ff6"
+            "download_url": "https://raw.githubusercontent.com/v4806/ReShade-Launcher/main/mod-loaders/ZZMI.zip",
+            "size": 3421821,
+            "sha256": "ee9c136339250dfd006b3bd4d2e2e0b721248b584b109d66cdb16ff8ded6999f"
+        },
+        {
+            "folder_name": "WWMI",
+            "display_name": "鸣潮",
+            "exe_names": [
+                "Client-Win64-Shipping.exe"
+            ],
+            "download_url": "https://raw.githubusercontent.com/v4806/ReShade-Launcher/main/mod-loaders/WWMI.zip",
+            "size": 3410088,
+            "sha256": "721c76e9455c22e02f84959717df9529d34a38c52d6f7f6eb7052ad42fc022e6"
+        },
+        {
+            "folder_name": "EFMI",
+            "display_name": "明日方舟：终末地",
+            "exe_names": [
+                "Endfield.exe"
+            ],
+            "download_url": "https://raw.githubusercontent.com/v4806/ReShade-Launcher/main/mod-loaders/EFMI.zip",
+            "size": 3547735,
+            "sha256": "74d39b408ab035b16290248c2425a052a8044fbd35b5f3661ccab85c19a2a9b6"
         }
+    ],
+    "game_presets": [
+        {
+            "id": "yuanshen_cn",
+            "name_key": "game_name_xxmi_yuanshen",
+            "module": "GIMI",
+            "game_exe_names": [
+                "YuanShen.exe"
+            ],
+            "candidate_exe_names": [
+                "YuanShen.exe"
+            ]
+        },
+        {
+            "id": "genshin_global",
+            "name_key": "game_name_xxmi_genshin",
+            "module": "GIMI",
+            "game_exe_names": [
+                "GenshinImpact.exe"
+            ],
+            "candidate_exe_names": [
+                "GenshinImpact.exe"
+            ]
+        },
+        {
+            "id": "bh3",
+            "name_key": "game_name_xxmi_bh3",
+            "module": "HIMI",
+            "game_exe_names": [
+                "BH3.exe"
+            ],
+            "candidate_exe_names": [
+                "BH3.exe"
+            ]
+        },
+        {
+            "id": "starrail",
+            "name_key": "game_name_xxmi_starrail",
+            "module": "SRMI",
+            "game_exe_names": [
+                "StarRail.exe"
+            ],
+            "candidate_exe_names": [
+                "StarRail.exe"
+            ]
+        },
+        {
+            "id": "zenless",
+            "name_key": "game_name_xxmi_zzz",
+            "module": "ZZMI",
+            "game_exe_names": [
+                "ZenlessZoneZero.exe",
+                "ZenlessZoneZeroBeta.exe"
+            ],
+            "candidate_exe_names": [
+                "ZenlessZoneZero.exe",
+                "ZenlessZoneZeroBeta.exe"
+            ]
+        },
+        {
+            "id": "wuthering",
+            "name_key": "game_name_xxmi_wuthering",
+            "module": "WWMI",
+            "game_exe_names": [
+                "Wuthering Waves.exe"
+            ],
+            "candidate_exe_names": [
+                "Client-Win64-Shipping.exe"
+            ]
+        },
+        {
+            "id": "endfield",
+            "name_key": "game_name_xxmi_endfield",
+            "module": "EFMI",
+            "game_exe_names": [
+                "Endfield.exe"
+            ],
+            "candidate_exe_names": [
+                "Endfield.exe"
+            ]
+        },
+        {
+            "id": "azurpromilia",
+            "name_key": "game_name_azurpromilia",
+            "module": "AZUR",
+            "game_exe_names": [
+                "AzurPromilia.exe"
+            ],
+            "candidate_exe_names": [
+                "AzurPromilia.exe"
+            ],
+            "required_game_directories": [
+                "AzurPromilia_Data"
+            ],
+            "launch_args": "-start=azurpromilia_launcher",
+            "process_timeout": 30
+        }
+    ],
+    "xxmi_modules": [
+        {
+            "module": "GIMI",
+            "name_key": "game_name_xxmi_genshin",
+            "game_exe_names": [
+                "GenshinImpact.exe",
+                "YuanShen.exe"
+            ],
+            "process_exe_names": [],
+            "process_exe_rel_paths": [],
+            "required_game_directories": [
+                "GenshinImpact_Data"
+            ],
+            "launcher_exe_names": [],
+            "launcher_folder_names": [],
+            "launch_args": "",
+            "direct_launch_args": "",
+            "process_timeout": 30
+        },
+        {
+            "module": "HIMI",
+            "name_key": "game_name_xxmi_bh3",
+            "game_exe_names": [
+                "BH3.exe"
+            ],
+            "process_exe_names": [],
+            "process_exe_rel_paths": [],
+            "required_game_directories": [
+                "BH3_Data"
+            ],
+            "launcher_exe_names": [],
+            "launcher_folder_names": [],
+            "launch_args": "",
+            "direct_launch_args": "",
+            "process_timeout": 30
+        },
+        {
+            "module": "SRMI",
+            "name_key": "game_name_xxmi_starrail",
+            "game_exe_names": [
+                "StarRail.exe"
+            ],
+            "process_exe_names": [],
+            "process_exe_rel_paths": [],
+            "required_game_directories": [
+                "StarRail_Data"
+            ],
+            "launcher_exe_names": [],
+            "launcher_folder_names": [],
+            "launch_args": "",
+            "direct_launch_args": "",
+            "process_timeout": 30
+        },
+        {
+            "module": "ZZMI",
+            "name_key": "game_name_xxmi_zzz",
+            "game_exe_names": [
+                "ZenlessZoneZero.exe",
+                "ZenlessZoneZeroBeta.exe"
+            ],
+            "process_exe_names": [],
+            "process_exe_rel_paths": [],
+            "required_game_directories": [
+                "ZenlessZoneZero_Data"
+            ],
+            "launcher_exe_names": [],
+            "launcher_folder_names": [],
+            "launch_args": "",
+            "direct_launch_args": "",
+            "process_timeout": 30
+        },
+        {
+            "module": "WWMI",
+            "name_key": "game_name_xxmi_wuthering",
+            "game_exe_names": [
+                "Wuthering Waves.exe"
+            ],
+            "process_exe_names": [
+                "Client-Win64-Shipping.exe"
+            ],
+            "process_exe_rel_paths": [
+                "Client/Binaries/Win64"
+            ],
+            "required_game_directories": [
+                "Client",
+                "Engine"
+            ],
+            "launcher_exe_names": [
+                "Wuthering Waves.exe"
+            ],
+            "launcher_folder_names": [],
+            "launch_args": "-dx11",
+            "direct_launch_args": "-dx11",
+            "process_timeout": 30
+        },
+        {
+            "module": "EFMI",
+            "name_key": "game_name_xxmi_endfield",
+            "game_exe_names": [
+                "Endfield.exe"
+            ],
+            "process_exe_names": [],
+            "process_exe_rel_paths": [],
+            "required_game_directories": [
+                "Endfield_Data"
+            ],
+            "launcher_exe_names": [
+                "Launcher.exe",
+                "Games.exe"
+            ],
+            "launcher_folder_names": [
+                "GRYPHLINK",
+                "Hypergryph Launcher"
+            ],
+            "launch_args": "",
+            "direct_launch_args": "-force-d3d11",
+            "process_timeout": 60
+        }
+    ],
+    "xxmi_launch_args_ZenlessZoneZeroBeta": [
+        "--nogui",
+        "--xxmi",
+        "ZZMI"
     ]
 }

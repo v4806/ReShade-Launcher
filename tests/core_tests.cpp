@@ -176,27 +176,130 @@ int wmain(int argc, wchar_t** argv) {
         R"({
   "builtin_mod_loaders": [
     {
-      "folder_name": "AzurPromilia",
+      "folder_name": "APMI",
       "display_name": "蓝色星原",
       "exe_names": ["AzurPromilia.exe"],
-      "download_url": "https://example.invalid/AzurPromilia.zip",
+      "download_url": "https://example.invalid/APMI.zip",
       "size": 6,
       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     },
     {
-      "folder_name": "ZenlessZoneZero",
+      "folder_name": "ZZMI",
       "display_name": "绝区零",
       "exe_names": ["ZenlessZoneZero.exe", "ZenlessZoneZeroBeta.exe"],
-      "download_url": "https://example.invalid/ZenlessZoneZero.zip",
+      "download_url": "https://example.invalid/ZZMI.zip",
       "size": 6,
       "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     }
   ]
 })");
     rs::ConfigManager configs(app);
+    const auto presets = rs::LoadGamePresets(temp / L"version.json");
+    Check(presets.size() == 8, "all game presets are available");
+    auto find_preset = [&](std::string_view id) {
+        const auto it = std::find_if(
+            presets.begin(), presets.end(),
+            [&](const auto& value) { return value.id == id; });
+        Check(it != presets.end(), "requested game preset exists");
+        return *it;
+    };
+    const auto modules = configs.XXMIModules();
+
+    const auto gimi_root = temp / L"preset-gimi";
+    WriteEmpty(gimi_root / L"YuanShen.exe");
+    WriteEmpty(gimi_root / L"GenshinImpact.exe");
+    std::filesystem::create_directories(gimi_root / L"GenshinImpact_Data");
+    const auto cn_target = rs::ResolveGamePresetTarget(
+        find_preset("yuanshen_cn"), modules, gimi_root / L"YuanShen.exe");
+    Check(cn_target && cn_target->target_program.filename() == L"YuanShen.exe",
+          "Genshin CN preset resolves YuanShen.exe");
+    const auto global_target = rs::ResolveGamePresetTarget(
+        find_preset("genshin_global"), modules,
+        gimi_root / L"GenshinImpact.exe");
+    Check(global_target &&
+              global_target->target_program.filename() == L"GenshinImpact.exe",
+          "Genshin global preset resolves GenshinImpact.exe");
+
+    const auto himi_root = temp / L"preset-himi";
+    WriteEmpty(himi_root / L"BH3.exe");
+    std::filesystem::create_directories(himi_root / L"BH3_Data");
+    Check(rs::ResolveGamePresetTarget(find_preset("bh3"), modules,
+                                     himi_root / L"BH3.exe")
+              .has_value(),
+          "HIMI preset resolves");
+
+    const auto srmi_root = temp / L"preset-srmi";
+    WriteEmpty(srmi_root / L"StarRail.exe");
+    std::filesystem::create_directories(srmi_root / L"StarRail_Data");
+    Check(rs::ResolveGamePresetTarget(find_preset("starrail"), modules,
+                                     srmi_root / L"StarRail.exe")
+              .has_value(),
+          "SRMI preset resolves");
+
+    const auto zzmi_root = temp / L"preset-zzmi";
+    WriteEmpty(zzmi_root / L"ZenlessZoneZeroBeta.exe");
+    std::filesystem::create_directories(zzmi_root / L"ZenlessZoneZero_Data");
+    Check(rs::ResolveGamePresetTarget(find_preset("zenless"), modules,
+                                     zzmi_root / L"ZenlessZoneZeroBeta.exe")
+              .has_value(),
+          "ZZMI beta preset resolves");
+
+    const auto preset_wuwa_root = temp / L"preset-wuwa";
+    const auto preset_wuwa_wrapper =
+        preset_wuwa_root / L"Wuthering Waves.exe";
+    const auto preset_wuwa_client =
+        preset_wuwa_root / L"Client" / L"Binaries" / L"Win64" /
+        L"Client-Win64-Shipping.exe";
+    WriteEmpty(preset_wuwa_wrapper);
+    WriteEmpty(preset_wuwa_client);
+    std::filesystem::create_directories(preset_wuwa_root / L"Engine");
+    const auto preset_wuwa_target = rs::ResolveGamePresetTarget(
+        find_preset("wuthering"), modules, preset_wuwa_wrapper);
+    std::error_code wuwa_path_error;
+    const bool preset_wuwa_paths_match =
+        preset_wuwa_target &&
+        std::filesystem::equivalent(preset_wuwa_target->launch_program,
+                                    preset_wuwa_wrapper, wuwa_path_error) &&
+        std::filesystem::equivalent(preset_wuwa_target->target_program,
+                                    preset_wuwa_client, wuwa_path_error);
+    Check(preset_wuwa_paths_match,
+          "WWMI preset separates wrapper and injection target");
+
+    const auto preset_efmi_root = temp / L"preset-efmi";
+    const auto preset_efmi_exe = preset_efmi_root / L"Endfield.exe";
+    WriteEmpty(preset_efmi_exe);
+    std::filesystem::create_directories(preset_efmi_root / L"Endfield_Data");
+    const auto preset_efmi_target = rs::ResolveGamePresetTarget(
+        find_preset("endfield"), modules, preset_efmi_exe);
+    std::error_code efmi_path_error;
+    const bool preset_efmi_paths_match =
+        preset_efmi_target &&
+        std::filesystem::equivalent(preset_efmi_target->target_program,
+                                    preset_efmi_exe, efmi_path_error);
+    Check(preset_efmi_paths_match &&
+              preset_efmi_target->launch_args == L"-force-d3d11",
+          "EFMI preset falls back to direct Endfield launch");
+
+    const auto azure_root = temp / L"preset-azure" / L"AzurPromilia_Game";
+    const auto azure_exe = azure_root / L"AzurPromilia.exe";
+    WriteEmpty(azure_exe);
+    std::filesystem::create_directories(azure_root / L"AzurPromilia_Data");
+    const auto azure_target = rs::ResolveGamePresetTarget(
+        find_preset("azurpromilia"), modules, azure_exe);
+    std::error_code azure_path_error;
+    const bool azure_paths_match =
+        azure_target &&
+        std::filesystem::equivalent(azure_target->launch_program, azure_exe,
+                                    azure_path_error) &&
+        std::filesystem::equivalent(azure_target->target_program, azure_exe,
+                                    azure_path_error);
+    Check(azure_paths_match &&
+              azure_target->launch_args == L"-start=azurpromilia_launcher",
+          "Azur Promilia preset uses the launch template");
+
     const auto game = temp / L"game" / L"AzurPromilia.exe";
     WriteEmpty(game);
-    WriteEmpty(temp / L"MOD_loader" / L"AzurPromilia" / L"d3d11.dll");
+    WriteEmpty(temp / L"MOD_loader" / L"APMI" / L"d3d11.dll");
 
     const auto builtin = configs.CreateBuiltin(game, true);
     Check(builtin.save_error.empty(), "builtin configuration persisted");
@@ -204,6 +307,12 @@ int wmain(int argc, wchar_t** argv) {
           "Azur Promilia launch arguments");
     Check(builtin.display_name == "蓝色星原", "Azur Promilia display name");
     Check(builtin.data.contains("d3d11_path"), "builtin d3d11 discovery");
+    Check(builtin.data["dll_files"].size() == 1 &&
+              builtin.data["dll_files"][0].is_string() &&
+              std::filesystem::path(rs::Utf8ToWide(
+                  builtin.data["dll_files"][0].get<std::string>()))
+                      .filename() == L"d3d11.dll",
+          "builtin loader is present in the editable DLL list");
     const auto missing_loader_game = temp / L"game" / L"UnknownGame.exe";
     WriteEmpty(missing_loader_game);
     const auto missing_loader_config =
@@ -215,10 +324,33 @@ int wmain(int argc, wchar_t** argv) {
           "builtin loader path is retained for later manual installation");
     Check(builtin.data.contains("reshade_dll"), "ReShade option persisted");
     const auto azur_loader = configs.ResolveBuiltinModLoader(game);
-    Check(azur_loader.folder_name == "AzurPromilia" &&
+    Check(azur_loader.folder_name == "APMI" &&
               azur_loader.display_name == "蓝色星原" &&
               azur_loader.downloadable(),
           "built-in loader metadata resolves");
+
+    const auto preset_builtin = configs.CreateBuiltin(
+        game, false, &*azure_target);
+    Check(preset_builtin.save_error.empty() &&
+              preset_builtin.config_name == "AzurPromilia_builtin_2" &&
+              preset_builtin.data["launch_args"] ==
+                  "-start=azurpromilia_launcher",
+          "preset built-in creation uses resolved launch fields and suffix");
+    const auto preset_game = configs.CreateGame(
+        preset_wuwa_target->target_program, false, &*preset_wuwa_target);
+    Check(preset_game.save_error.empty() &&
+              preset_game.data["launch_program"].get<std::string>().ends_with(
+                  "Wuthering Waves.exe") &&
+              preset_game.data["target_program"].get<std::string>().ends_with(
+                  "Client-Win64-Shipping.exe"),
+          "preset game creation preserves launch and injection targets");
+    const auto preset_custom = configs.CreateCustom(
+        azure_target->target_program, {azure_exe}, false, &*azure_target);
+    Check(preset_custom.save_error.empty() &&
+              preset_custom.data["launch_args"] ==
+                  "-start=azurpromilia_launcher" &&
+              preset_custom.data["dll_files"].size() == 1,
+          "preset custom creation keeps user DLLs and launch fields");
 
     const auto loaded = configs.Load(builtin.config_name);
     Check(loaded.has_value(), "configuration reload");
@@ -240,6 +372,25 @@ int wmain(int argc, wchar_t** argv) {
     const auto beta_xxmi_exe =
         temp / L"XXMI" / L"Resources" / L"Bin" / L"XXMI Launcher.exe";
     WriteEmpty(temp / L"XXMI" / L"ZZMI" / L"d3d11.dll");
+    WriteEmpty(beta_xxmi_exe);
+    const auto launcher_candidates = rs::XXMIScanner::FindLaunchersDeep(
+        {beta_xxmi_exe}, nullptr);
+    std::error_code launcher_path_error;
+    const bool found_saved_launcher = std::any_of(
+        launcher_candidates.begin(), launcher_candidates.end(),
+        [&](const auto& candidate) {
+            return std::filesystem::equivalent(candidate.program, beta_xxmi_exe,
+                                               launcher_path_error);
+        });
+    Check(found_saved_launcher,
+          "XXMI launcher candidate is found from a saved path");
+    Check(rs::XXMIScanner::ValidateLauncher(beta_xxmi_exe),
+          "valid XXMI launcher root is accepted");
+    const auto invalid_launcher =
+        temp / L"Invalid XXMI" / L"XXMI Launcher.exe";
+    WriteEmpty(invalid_launcher);
+    Check(!rs::XXMIScanner::ValidateLauncher(invalid_launcher),
+          "XXMI launcher outside a valid root is rejected");
     const auto beta_xxmi = configs.CreateXXMI(
         beta_game, beta_xxmi_exe, false);
     Check(beta_xxmi.save_error.empty(),
@@ -249,8 +400,94 @@ int wmain(int argc, wchar_t** argv) {
     Check(beta_xxmi.data["dll_files"].size() == 1,
           "XXMI module DLL is recorded");
     const auto beta_loader = configs.ResolveBuiltinModLoader(beta_game);
-    Check(beta_loader.folder_name == "ZenlessZoneZero",
+    Check(beta_loader.folder_name == "ZZMI",
           "Zenless Zone Zero Beta maps to the production loader");
+    Check(beta_xxmi.data["launch_args"] == "",
+          "Zenless Zone Zero Beta uses empty XXMI launch arguments");
+    Check(beta_xxmi.data["process_timeout"] == 30,
+          "Zenless Zone Zero Beta uses the default XXMI timeout");
+
+    const auto gimi_game = temp / L"game" / L"YuanShen.exe";
+    WriteEmpty(gimi_game);
+    WriteEmpty(temp / L"XXMI" / L"GIMI" / L"d3d11.dll");
+    const auto gimi = configs.CreateXXMI(gimi_game, beta_xxmi_exe, false);
+    Check(gimi.save_error.empty(), "GIMI YuanShen configuration persisted");
+    Check(gimi.data["launch_program"] == gimi.data["target_program"],
+          "GIMI keeps launch and target together");
+    Check(gimi.data["launch_args"] == "",
+          "GIMI does not force the old D3D11 argument");
+    const auto gimi_second = configs.CreateXXMI(gimi_game, beta_xxmi_exe, false);
+    Check(gimi_second.config_name == "YuanShen_xxmi_2",
+          "new XXMI profile name does not overwrite an existing profile");
+
+    const auto wuwa_root = temp / L"wuwa";
+    const auto wuwa_client = wuwa_root / L"Client" / L"Binaries" / L"Win64" /
+                             L"Client-Win64-Shipping.exe";
+    const auto wuwa_wrapper = wuwa_root / L"Wuthering Waves.exe";
+    WriteEmpty(wuwa_client);
+    WriteEmpty(wuwa_wrapper);
+    std::filesystem::create_directories(wuwa_root / L"Client" / L"Content" / L"HD");
+    std::filesystem::create_directories(wuwa_root / L"Engine");
+    WriteEmpty(temp / L"XXMI" / L"WWMI" / L"d3d11.dll");
+    const auto wuwa = configs.CreateXXMI(wuwa_client, beta_xxmi_exe, false);
+    Check(wuwa.save_error.empty(), "WWMI configuration persisted");
+    Check(wuwa.data["target_program"].get<std::string>().ends_with(
+              "Client-Win64-Shipping.exe"),
+          "WWMI keeps the client as the injection target");
+    Check(wuwa.data["launch_program"].get<std::string>().ends_with(
+              "Wuthering Waves.exe"),
+          "WWMI uses the wrapper as the launch program");
+    Check(wuwa.data["launch_args"] == "-dx11 -krqlv=hd",
+          "WWMI appends the detected resource tier");
+
+    const auto efmi_root = temp / L"efmi";
+    const auto efmi_game_root = efmi_root / L"games" / L"EndField Game";
+    const auto efmi_target = efmi_game_root / L"Endfield.exe";
+    const auto efmi_launcher = efmi_root / L"Launcher.exe";
+    WriteEmpty(efmi_target);
+    WriteEmpty(efmi_launcher);
+    std::filesystem::create_directories(efmi_game_root / L"Endfield_Data");
+    WriteEmpty(temp / L"XXMI" / L"EFMI" / L"d3d11.dll");
+    const auto efmi_xxmi_config = temp / L"XXMI" / L"XXMI Launcher Config.json";
+    Check(rs::WriteJsonAtomic(
+              efmi_xxmi_config,
+              rs::Json{{"Importers",
+                         {{"EFMI",
+                           {{"Importer",
+                             {{"game_folder", rs::WideToUtf8(efmi_game_root.wstring())},
+                              {"launcher_folder", rs::WideToUtf8(efmi_root.wstring())}}}}}}}}),
+          "EFMI XXMI config fixture written");
+    auto combined_xxmi_config = rs::ReadJson(efmi_xxmi_config);
+    Check(combined_xxmi_config.has_value(), "XXMI config readable");
+    (*combined_xxmi_config)["Importers"]["WWMI"] = {
+        {"Importer", {{"game_folder", rs::WideToUtf8(wuwa_root.wstring())}}}};
+    Check(rs::WriteJsonAtomic(efmi_xxmi_config, *combined_xxmi_config),
+          "WWMI XXMI config fixture written");
+    const auto efmi = configs.CreateXXMI(efmi_target, beta_xxmi_exe, false);
+    Check(efmi.save_error.empty(), "EFMI configuration persisted");
+    Check(efmi.data["target_program"].get<std::string>().ends_with("Endfield.exe"),
+          "EFMI keeps Endfield as the injection target");
+    Check(efmi.data["launch_program"].get<std::string>().ends_with("Launcher.exe"),
+          "EFMI prefers the official Launcher.exe");
+    Check(efmi.data["launch_args"] == "",
+          "EFMI launcher does not receive direct-start arguments");
+    Check(efmi.data["process_timeout"] == 60,
+          "EFMI uses the extended launcher timeout");
+
+    const auto efmi_candidates = rs::XXMIScanner::FindGames(
+        L"EFMI", configs.XXMIModules(), beta_xxmi_exe.wstring(), nullptr);
+    const bool found_efmi_candidate = std::any_of(
+        efmi_candidates.begin(), efmi_candidates.end(), [&](const auto& candidate) {
+            return candidate.target_program.filename() == L"Endfield.exe";
+        });
+    Check(found_efmi_candidate, "XXMI scanner finds EFMI from its config");
+    const auto wuwa_candidates = rs::XXMIScanner::FindGames(
+        L"WWMI", configs.XXMIModules(), beta_xxmi_exe.wstring(), nullptr);
+    const bool found_wuwa_candidate = std::any_of(
+        wuwa_candidates.begin(), wuwa_candidates.end(), [&](const auto& candidate) {
+            return candidate.target_program.filename() == L"Client-Win64-Shipping.exe";
+        });
+    Check(found_wuwa_candidate, "XXMI scanner finds WWMI from its config");
 
     const auto loader_archive = temp / L"loader-test.zip";
     Check(WriteZip(loader_archive), "test Mod loader archive created");
@@ -299,6 +536,63 @@ int wmain(int argc, wchar_t** argv) {
               std::string::npos,
           "Mod preset value synchronized");
 
+    const auto preset_root = app.reshade_dir() / L"Presets";
+    rs::WriteUtf8Atomic(preset_root / L"focus2.ini", "focus2-root");
+    rs::WriteUtf8Atomic(preset_root / L"custom.ini", "custom-root");
+    rs::WriteUtf8Atomic(preset_root / L"ignored.txt", "ignored");
+    rs::WriteUtf8Atomic(preset_root / L"nested" / L"nested.ini", "nested");
+    const auto beta_reshade_config =
+        app.reshade_dir() / L"reshade_config" / L"ZenlessZoneZeroBeta.ini";
+    rs::WriteUtf8Atomic(
+        beta_reshade_config,
+        "[GENERAL]\nPresetPath=.\\Presets\\focus2.ini\nNoDebugInfo=1\n");
+    std::string preset_error;
+    Check(rs::ReShadePresetService::PrepareFirstLaunch(
+              app, beta_game, &preset_error),
+          "first ReShade launch prepares game presets");
+    const auto beta_presets = preset_root / L"ZenlessZoneZeroBeta";
+    Check(rs::FileExists(beta_presets / L"focus2.ini") &&
+              rs::FileExists(beta_presets / L"custom.ini"),
+          "root ReShade INI presets copied");
+    Check(!rs::FileExists(beta_presets / L"ignored.txt") &&
+              !rs::FileExists(beta_presets / L"nested" / L"nested.ini"),
+          "only root ReShade INI presets copied");
+    Check(rs::ReadUtf8(beta_reshade_config)
+                  .value_or("")
+                  .find("PresetPath=.\\Presets\\ZenlessZoneZeroBeta\\focus2.ini") !=
+              std::string::npos,
+          "game ReShade preset path updated");
+
+    rs::WriteUtf8Atomic(beta_presets / L"custom.ini", "user-change");
+    rs::WriteUtf8Atomic(preset_root / L"late.ini", "late-root");
+    rs::WriteUtf8Atomic(
+        beta_reshade_config,
+        "[GENERAL]\nPresetPath=.\\Presets\\manual.ini\n");
+    Check(rs::ReShadePresetService::PrepareFirstLaunch(
+              app, beta_game, &preset_error),
+          "existing game preset directory is skipped");
+    Check(rs::ReadUtf8(beta_presets / L"custom.ini").value_or("") ==
+                  "user-change" &&
+              !rs::FileExists(beta_presets / L"late.ini"),
+          "existing game preset directory is not modified");
+    Check(rs::ReadUtf8(beta_reshade_config)
+                  .value_or("")
+                  .find("PresetPath=.\\Presets\\manual.ini") !=
+              std::string::npos,
+          "existing preset path is preserved");
+
+    const auto empty_presets = preset_root / L"ExistingGame";
+    std::filesystem::create_directories(empty_presets);
+    const auto existing_game = temp / L"game" / L"ExistingGame.exe";
+    WriteEmpty(existing_game);
+    Check(rs::ReShadePresetService::PrepareFirstLaunch(
+              app, existing_game, &preset_error),
+          "empty existing game preset directory is accepted");
+    Check(!rs::FileExists(empty_presets / L"focus2.ini") &&
+              !rs::FileExists(app.reshade_dir() / L"reshade_config" /
+                              L"ExistingGame.ini"),
+          "empty existing game preset directory remains untouched");
+
     rs::Json custom = {
         {"launch_program", rs::WideToUtf8(game.wstring())},
         {"target_program", rs::WideToUtf8(game.wstring())},
@@ -317,7 +611,7 @@ int wmain(int argc, wchar_t** argv) {
         {"mode", "builtin"},
         {"mod_loader_dir",
          rs::WideToUtf8(
-             (temp / L"MOD_loader" / L"AzurPromilia").wstring())},
+             (temp / L"MOD_loader" / L"APMI").wstring())},
         {"injection_method", "direct"},
         {"launch_program", rs::WideToUtf8(game.wstring())},
         {"target_program", rs::WideToUtf8(game.wstring())},
@@ -329,6 +623,37 @@ int wmain(int argc, wchar_t** argv) {
     Check(builtin_error.empty() && builtin_plan.direct_dlls.size() == 1 &&
               builtin_plan.direct_dlls.front().filename() == L"d3d11.dll",
           "builtin loader is resolved at launch time");
+    Check(!builtin_plan.uses_reshade,
+          "builtin-only plan does not prepare ReShade presets");
+
+    rs::Json editable_builtin = builtin_launch;
+    editable_builtin["dll_files"] = rs::Json::array();
+    editable_builtin["dll_list_editable"] = true;
+    builtin_error.clear();
+    const auto empty_builtin_plan =
+        builtin_processes.BuildInjectionPlan(editable_builtin, &builtin_error);
+    Check(builtin_error.empty() && empty_builtin_plan.direct_dlls.empty(),
+          "builtin DLL list can remove the loader without implicit fallback");
+
+    editable_builtin["dll_files"].push_back(
+        rs::WideToUtf8(first.wstring()));
+    builtin_error.clear();
+    const auto edited_builtin_plan =
+        builtin_processes.BuildInjectionPlan(editable_builtin, &builtin_error);
+    Check(builtin_error.empty() && edited_builtin_plan.direct_dlls.size() == 1 &&
+              edited_builtin_plan.direct_dlls.front() == first,
+          "builtin DLL list controls the injected DLLs");
+
+    rs::Json legacy_builtin = builtin_launch;
+    legacy_builtin["dll_files"] = rs::Json::array();
+    legacy_builtin["dll_files"].push_back(rs::WideToUtf8(first.wstring()));
+    builtin_error.clear();
+    const auto legacy_builtin_plan =
+        builtin_processes.BuildInjectionPlan(legacy_builtin, &builtin_error);
+    Check(builtin_error.empty() && legacy_builtin_plan.direct_dlls.size() == 2 &&
+              legacy_builtin_plan.direct_dlls.front().filename() ==
+                  L"d3d11.dll",
+          "legacy builtin configs retain implicit loader compatibility");
 
     const auto custom_config = configs.CreateCustom(
         game,
@@ -352,6 +677,7 @@ int wmain(int argc, wchar_t** argv) {
     Check(plan.direct_dlls[0].filename() == L"ReShade64.dll", "ReShade injected first");
     Check(plan.direct_dlls[1] == first, "first custom DLL injected");
     Check(plan.direct_dlls[2] == second, "second custom DLL injected");
+    Check(plan.uses_reshade, "ReShade preset preparation is enabled");
 
     custom["reshade_dll"] = nullptr;
     error.clear();
@@ -359,6 +685,8 @@ int wmain(int argc, wchar_t** argv) {
     Check(error.empty(), "null ReShade value ignored");
     Check(no_reshade.direct_dlls.size() == 2,
           "null ReShade value does not inject");
+    Check(!no_reshade.uses_reshade,
+          "plan without ReShade does not prepare presets");
     custom["reshade_dll"] = "ReShade64.dll";
 
     const auto wuthering_client =
@@ -489,6 +817,28 @@ int wmain(int argc, wchar_t** argv) {
           "built-in-only lite switch removes custom shader files");
     Check(rs::ReadUtf8(shared_shader).value_or("") == "lite-shared",
           "built-in-only lite switch deploys the selected pack version");
+
+    const auto empty_runtime_root = temp / L"empty-runtime";
+    rs::AppData empty_runtime_app(empty_runtime_root);
+    empty_runtime_app.Load();
+    rs::ShaderPackManager empty_shader_packs(empty_runtime_app);
+    Check(empty_shader_packs.Recover(),
+          "empty shader tree recovery succeeds without deploying a pack");
+    Check(!rs::DirectoryExists(empty_runtime_app.reshade_dir() /
+                               L"reshade_shaders" / L"Shaders"),
+          "empty shader tree is not seeded on recovery");
+
+    const auto no_presets_root = temp / L"no-presets-runtime";
+    rs::AppData no_presets_app(no_presets_root);
+    no_presets_app.Load();
+    const auto no_presets_game = temp / L"game" / L"NoPresets.exe";
+    WriteEmpty(no_presets_game);
+    std::string no_presets_error;
+    Check(rs::ReShadePresetService::PrepareFirstLaunch(
+              no_presets_app, no_presets_game, &no_presets_error),
+          "missing preset tree is accepted");
+    Check(!rs::DirectoryExists(no_presets_app.reshade_dir() / L"Presets"),
+          "missing preset tree is not seeded by the launcher");
 
     std::string digest =
         "sha256:c6f6d435e0eeda453804fa66083cc3c1d5a2876be6dabf8d9ef11bbb34d80e1e";

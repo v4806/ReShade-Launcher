@@ -18,13 +18,6 @@ MANIFEST_ITEMS = [
     {"path": "b.jpg", "type": "file"},
     {"path": "icon.ico", "type": "file"},
     {"path": "ReShade/ReShade64.dll", "type": "file"},
-    {"path": "ReShade/Addons", "type": "dir"},
-    {"path": "ReShade/Presets", "type": "dir", "preserve_existing": True},
-    {
-        "path": "ReShade/reshade_shaders",
-        "type": "dir",
-        "preserve_existing": True,
-    },
     {"path": "ReShade/sound", "type": "dir"},
     {"path": "README", "type": "dir"},
 ]

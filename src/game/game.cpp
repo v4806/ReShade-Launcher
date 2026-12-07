@@ -4,8 +4,10 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#include <winreg.h>
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <fstream>
 #include <map>
@@ -286,6 +288,72 @@ std::optional<std::pair<std::string, std::string>> ParseIniAssignment(
     return std::make_pair(std::move(key), std::move(value));
 }
 
+std::string TrimAscii(std::string_view value) {
+    const auto first = value.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) return {};
+    const auto last = value.find_last_not_of(" \t\r\n");
+    return std::string(value.substr(first, last - first + 1));
+}
+
+std::string SetIniValue(std::string_view contents,
+                        std::string_view section,
+                        std::string_view key,
+                        std::string_view value) {
+    const std::string eol =
+        contents.find("\r\n") != std::string_view::npos ? "\r\n" : "\n";
+    std::vector<std::string> lines;
+    std::istringstream input{std::string(contents)};
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+    }
+
+    const std::string target_section = ToLower(std::string(section));
+    const std::string target_key = ToLower(std::string(key));
+    bool in_section = false;
+    bool section_found = false;
+    bool value_replaced = false;
+    size_t insertion_index = std::string::npos;
+    for (size_t index = 0; index < lines.size(); ++index) {
+        const std::string trimmed = TrimAscii(lines[index]);
+        if (trimmed.size() >= 2 && trimmed.front() == '[' &&
+            trimmed.back() == ']') {
+            in_section =
+                ToLower(trimmed.substr(1, trimmed.size() - 2)) ==
+                target_section;
+            if (in_section) {
+                section_found = true;
+                insertion_index = index + 1;
+            }
+            continue;
+        }
+        if (!in_section) continue;
+        insertion_index = index + 1;
+        const auto assignment = ParseIniAssignment(lines[index]);
+        if (!assignment || ToLower(assignment->first) != target_key) continue;
+        lines[index] = std::string(key) + "=" + std::string(value);
+        value_replaced = true;
+    }
+
+    if (!section_found) {
+        lines.insert(lines.begin(), {"[" + std::string(section) + "]",
+                                     std::string(key) + "=" +
+                                         std::string(value),
+                                     ""});
+    } else if (!value_replaced) {
+        lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(insertion_index),
+                     std::string(key) + "=" + std::string(value));
+    }
+
+    std::string result;
+    for (const auto& item : lines) {
+        result += item;
+        result += eol;
+    }
+    return result;
+}
+
 std::string LastPathComponent(std::string value) {
     std::replace(value.begin(), value.end(), '/', '\\');
     const auto pos = value.rfind('\\');
@@ -456,11 +524,18 @@ InjectionPlan ProcessManager::BuildInjectionPlan(const Json& config,
         AppendUniquePath(&plan.direct_dlls,
                          ResolveRuntimeFile(L"ReShade/ReShade64.dll"));
     }
-    if (config.contains("d3d11_path") && config["d3d11_path"].is_string()) {
+    const bool has_dll_files =
+        config.contains("dll_files") && config["dll_files"].is_array();
+    const bool builtin = config.value("mode", "") == "builtin";
+    const bool dll_list_authoritative =
+        has_dll_files &&
+        (!builtin || config.value("dll_list_editable", false));
+    if (!dll_list_authoritative && config.contains("d3d11_path") &&
+        config["d3d11_path"].is_string()) {
         AppendUniquePath(
             &plan.direct_dlls,
             Utf8ToWide(config["d3d11_path"].get<std::string>()));
-    } else if (config.value("mode", "") == "builtin" &&
+    } else if (!dll_list_authoritative && builtin &&
                config.contains("mod_loader_dir") &&
                config["mod_loader_dir"].is_string()) {
         const std::filesystem::path loader_dir =
@@ -475,7 +550,7 @@ InjectionPlan ProcessManager::BuildInjectionPlan(const Json& config,
         }
         AppendUniquePath(&plan.direct_dlls, fallback);
     }
-    if (config.contains("dll_files") && config["dll_files"].is_array()) {
+    if (has_dll_files) {
         for (const auto& path : config["dll_files"]) {
             if (path.is_string()) {
                 AppendUniquePath(&plan.direct_dlls,
@@ -483,6 +558,11 @@ InjectionPlan ProcessManager::BuildInjectionPlan(const Json& config,
             }
         }
     }
+    plan.uses_reshade =
+        std::any_of(plan.direct_dlls.begin(), plan.direct_dlls.end(),
+                    [](const auto& dll) {
+                        return _wcsicmp(dll.filename().c_str(), L"ReShade64.dll") == 0;
+                    });
     for (const auto& dll : plan.direct_dlls) {
         if (!FileExists(dll)) {
             if (error) *error = "DLL not found: " + WideToUtf8(dll.wstring());
@@ -751,6 +831,13 @@ LaunchResult ProcessManager::Launch(const Json& config, LogCallback log) {
         return {LaunchSession{}, "launch_program not found: " +
                                      WideToUtf8(launch_program.wstring())};
     }
+    if (plan.uses_reshade) {
+        std::string preset_error;
+        if (!ReShadePresetService::PrepareFirstLaunch(
+                app_, target_program, &preset_error)) {
+            return {LaunchSession{}, preset_error};
+        }
+    }
     std::string job_error;
     HANDLE job = CreateLaunchJob(&job_error);
     if (!job) return {LaunchSession{}, job_error};
@@ -898,6 +985,93 @@ LaunchResult ProcessManager::Launch(const Json& config, LogCallback log) {
     return {LaunchSession(process.hProcess, job, process.dwProcessId, target_pid,
                           std::move(pre_launch_pids)),
             {}};
+}
+
+bool ReShadePresetService::PrepareFirstLaunch(
+    const AppData& app, const std::filesystem::path& game_program,
+    std::string* error) {
+    if (error) error->clear();
+    const std::wstring game_name = game_program.stem().wstring();
+    if (game_name.empty()) {
+        if (error) *error = "Cannot determine the game executable name";
+        return false;
+    }
+
+    const auto presets_root = app.reshade_dir() / L"Presets";
+    const auto game_presets = presets_root / game_name;
+    if (DirectoryExists(game_presets)) return true;
+    if (!DirectoryExists(presets_root)) return true;
+
+    std::vector<std::filesystem::path> preset_files;
+    bool has_focus2 = false;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(
+             presets_root,
+             std::filesystem::directory_options::skip_permission_denied, ec),
+         end;
+         !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        if (_wcsicmp(it->path().extension().c_str(), L".ini") != 0) continue;
+        preset_files.push_back(it->path());
+        if (_wcsicmp(it->path().filename().c_str(), L"focus2.ini") == 0) {
+            has_focus2 = true;
+        }
+    }
+    if (ec) {
+        if (error) {
+            *error = "Cannot inspect ReShade presets: " + ec.message();
+        }
+        return false;
+    }
+    if (preset_files.empty()) return true;
+    if (!has_focus2) {
+        if (error) *error = "ReShade preset focus2.ini was not found";
+        return false;
+    }
+
+    std::filesystem::create_directories(game_presets, ec);
+    if (ec) {
+        if (error) {
+            *error = "Cannot create game preset directory: " + ec.message();
+        }
+        return false;
+    }
+
+    auto remove_partial = [&]() {
+        std::error_code ignored;
+        std::filesystem::remove_all(game_presets, ignored);
+    };
+    for (const auto& source : preset_files) {
+        const auto destination = game_presets / source.filename();
+        std::filesystem::copy_file(source, destination,
+                                   std::filesystem::copy_options::none, ec);
+        if (ec) {
+            remove_partial();
+            if (error) {
+                *error = "Cannot copy ReShade preset " +
+                         WideToUtf8(source.filename().wstring()) + ": " +
+                         ec.message();
+            }
+            return false;
+        }
+    }
+
+    const auto config_path =
+        app.reshade_dir() / L"reshade_config" / (game_name + L".ini");
+    const std::string current = ReadUtf8(config_path).value_or("[GENERAL]\r\n");
+    const std::string preset_path =
+        ".\\Presets\\" + WideToUtf8(game_name) + "\\focus2.ini";
+    const std::string updated =
+        SetIniValue(current, "GENERAL", "PresetPath", preset_path);
+    if (!WriteUtf8Atomic(config_path, updated)) {
+        remove_partial();
+        if (error) {
+            *error = "Cannot update ReShade preset path: " +
+                     WideToUtf8(config_path.wstring());
+        }
+        return false;
+    }
+    return true;
 }
 
 bool ProcessManager::IsRunning(DWORD pid) const {
@@ -1757,6 +1931,604 @@ std::optional<std::filesystem::path> FindQuickCandidates(
     return std::nullopt;
 }
 
+const XXMIModuleDefinition* FindModuleDefinition(
+    const std::vector<XXMIModuleDefinition>& modules, std::wstring_view module) {
+    const auto value = ToLower(module);
+    for (const auto& definition : modules) {
+        if (ToLower(Utf8ToWide(definition.module)) == value) return &definition;
+    }
+    return nullptr;
+}
+
+void AddCandidate(const std::vector<XXMIModuleDefinition>& modules,
+                  const std::filesystem::path& selected,
+                  const std::filesystem::path& xxmi_exe,
+                  std::string_view source,
+                  std::vector<XXMIGameCandidate>* candidates) {
+    const auto info = ResolveXXMIPrograms(modules, selected, xxmi_exe);
+    if (!info) return;
+    if (const auto* definition = FindModuleDefinition(modules, Utf8ToWide(info->module))) {
+        if (!definition->required_game_directories.empty()) {
+            bool has_all_required_directories = true;
+            for (const auto& directory : definition->required_game_directories) {
+                if (!DirectoryExists(info->game_root / directory)) {
+                    has_all_required_directories = false;
+                    break;
+                }
+            }
+            if (!has_all_required_directories) return;
+        }
+    }
+    const auto key = ToLower(info->target_program.wstring());
+    for (const auto& existing : *candidates) {
+        if (ToLower(existing.target_program.wstring()) == key) return;
+    }
+    candidates->push_back({info->module, info->game_root, info->launch_program,
+                           info->target_program, std::string(source)});
+}
+
+void AddFolderCandidates(const std::vector<XXMIModuleDefinition>& modules,
+                         std::wstring_view module,
+                         const std::filesystem::path& folder,
+                         const std::filesystem::path& xxmi_exe,
+                         std::string_view source,
+                         std::vector<XXMIGameCandidate>* candidates) {
+    const auto* definition = FindModuleDefinition(modules, module);
+    if (!definition || folder.empty() || !DirectoryExists(folder)) return;
+    std::vector<std::wstring> names = definition->game_exe_names;
+    names.insert(names.end(), definition->process_exe_names.begin(),
+                 definition->process_exe_names.end());
+    names.insert(names.end(), definition->launcher_exe_names.begin(),
+                 definition->launcher_exe_names.end());
+    for (const auto& name : names) {
+        AddCandidate(modules, folder / name, xxmi_exe, source, candidates);
+    }
+    for (const auto& relative : definition->process_exe_rel_paths) {
+        for (const auto& name : definition->process_exe_names) {
+            AddCandidate(modules, folder / relative / name, xxmi_exe, source,
+                         candidates);
+        }
+    }
+}
+
+std::vector<std::filesystem::path> ExtractExecutablePaths(std::string_view text) {
+    std::vector<std::filesystem::path> result;
+    std::set<std::wstring> seen;
+    for (size_t index = 0; index + 2 < text.size(); ++index) {
+        if (!std::isalpha(static_cast<unsigned char>(text[index])) ||
+            text[index + 1] != ':' ||
+            (text[index + 2] != '\\' && text[index + 2] != '/')) {
+            continue;
+        }
+        size_t end = text.find(".exe", index + 3);
+        if (end == std::string_view::npos) continue;
+        end += 4;
+        const std::string value(text.substr(index, end - index));
+        const auto path = std::filesystem::path(Utf8ToWide(value)).lexically_normal();
+        if (!FileExists(path)) continue;
+        const auto key = ToLower(path.wstring());
+        if (seen.insert(key).second) result.push_back(path);
+        index = end - 1;
+    }
+    return result;
+}
+
+}  // namespace
+
+namespace {
+
+void CollectConfigCandidates(const std::vector<XXMIModuleDefinition>& modules,
+                             std::wstring_view module,
+                             const std::filesystem::path& xxmi_exe,
+                             std::vector<XXMIGameCandidate>* candidates) {
+    const auto root = XxmiRootFromExe(xxmi_exe);
+    if (root.empty()) return;
+    const auto config = ReadJson(root / L"XXMI Launcher Config.json");
+    if (!config || !config->contains("Importers") ||
+        !(*config)["Importers"].is_object()) return;
+    const auto& importers = (*config)["Importers"];
+    const auto it = importers.find(WideToUtf8(module));
+    if (it == importers.end() || !it->is_object() || !it->contains("Importer") ||
+        !(*it)["Importer"].is_object()) return;
+    const auto& importer = (*it)["Importer"];
+    for (const char* key : {"game_folder", "launcher_folder"}) {
+        if (!importer.contains(key) || !importer[key].is_string()) continue;
+        std::wstring value = Utf8ToWide(importer[key].get<std::string>());
+        if (value.empty()) continue;
+        std::filesystem::path path(value);
+        if (path.is_relative()) path = root / path;
+        AddCandidate(modules, path, xxmi_exe, "XXMI config", candidates);
+        AddFolderCandidates(modules, module, path, xxmi_exe, "XXMI config",
+                            candidates);
+    }
+}
+
+void CollectKnownCandidates(const std::vector<XXMIModuleDefinition>& modules,
+                            std::wstring_view module,
+                            const std::filesystem::path& xxmi_exe,
+                            std::atomic_bool* cancel,
+                            std::vector<XXMIGameCandidate>* candidates) {
+    const auto* definition = FindModuleDefinition(modules, module);
+    if (!definition) return;
+    std::vector<std::wstring> names = definition->game_exe_names;
+    names.insert(names.end(), definition->process_exe_names.begin(),
+                 definition->process_exe_names.end());
+    names.insert(names.end(), definition->launcher_exe_names.begin(),
+                 definition->launcher_exe_names.end());
+    for (const auto& name : names) {
+        if (cancel && cancel->load()) return;
+        if (const auto found = FindQuickCandidates(name, xxmi_exe.wstring(), cancel)) {
+            AddCandidate(modules, *found, xxmi_exe, "known path", candidates);
+        }
+    }
+}
+
+void CollectRegistryCandidates(const std::vector<XXMIModuleDefinition>& modules,
+                               const std::filesystem::path& xxmi_exe,
+                               std::vector<XXMIGameCandidate>* candidates) {
+    static constexpr const wchar_t* keys[] = {
+        L"SOFTWARE\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache",
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FeatureUsage\\AppSwitched",
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FeatureUsage\\ShowJumpView",
+    };
+    for (const auto* key_path : keys) {
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, key_path, 0, KEY_READ, &key) != ERROR_SUCCESS) {
+            continue;
+        }
+        DWORD value_count = 0;
+        DWORD max_name = 0;
+        DWORD max_data = 0;
+        if (RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                             &value_count, &max_name, &max_data, nullptr, nullptr) ==
+            ERROR_SUCCESS) {
+            std::wstring name(max_name + 1, L'\0');
+            std::vector<BYTE> data(max_data + 2);
+            for (DWORD index = 0; index < value_count; ++index) {
+                DWORD name_size = static_cast<DWORD>(name.size());
+                DWORD data_size = static_cast<DWORD>(data.size());
+                DWORD type = 0;
+                if (RegEnumValueW(key, index, name.data(), &name_size, nullptr, &type,
+                                  data.data(), &data_size) != ERROR_SUCCESS) {
+                    continue;
+                }
+                std::string text = WideToUtf8(std::wstring_view(name.data(), name_size));
+                if (type == REG_SZ || type == REG_EXPAND_SZ) {
+                    text += "\n" + WideToUtf8(std::wstring_view(
+                        reinterpret_cast<const wchar_t*>(data.data()), data_size / sizeof(wchar_t)));
+                }
+                for (const auto& path : ExtractExecutablePaths(text)) {
+                    AddCandidate(modules, path, xxmi_exe, "registry", candidates);
+                }
+            }
+        }
+        RegCloseKey(key);
+    }
+}
+
+std::filesystem::path CanonicalizedPath(const std::filesystem::path& path) {
+    std::error_code ec;
+    const auto result = std::filesystem::weakly_canonical(path, ec);
+    return ec ? path.lexically_normal() : result;
+}
+std::filesystem::path ResolveShortcutTarget(const std::filesystem::path& shortcut) {
+    IShellLinkW* link = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&link)))) {
+        return {};
+    }
+    IPersistFile* file = nullptr;
+    std::filesystem::path result;
+    if (SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&file)))) {
+        if (SUCCEEDED(file->Load(shortcut.c_str(), STGM_READ))) {
+            wchar_t target[MAX_PATH]{};
+            WIN32_FIND_DATAW data{};
+            if (SUCCEEDED(link->GetPath(target, MAX_PATH, &data, SLGP_RAWPATH))) {
+                result = target;
+            }
+        }
+        file->Release();
+    }
+    link->Release();
+    return result;
+}
+
+void AddLauncherCandidate(const std::filesystem::path& path,
+                          std::string_view source,
+                          std::vector<XXMILauncherCandidate>* candidates) {
+    if (!FileExists(path) ||
+        _wcsicmp(path.filename().c_str(), L"XXMI Launcher.exe") != 0) {
+        return;
+    }
+    const auto key = ToLower(CanonicalizedPath(path).wstring());
+    for (const auto& existing : *candidates) {
+        if (ToLower(CanonicalizedPath(existing.program).wstring()) == key) return;
+    }
+    candidates->push_back({CanonicalizedPath(path), std::string(source)});
+}
+
+void CollectLauncherRegistry(std::vector<XXMILauncherCandidate>* candidates) {
+    static constexpr const wchar_t* keys[] = {
+        L"SOFTWARE\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache",
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FeatureUsage\\AppSwitched",
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FeatureUsage\\ShowJumpView",
+    };
+    for (const auto* key_path : keys) {
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, key_path, 0, KEY_READ, &key) !=
+            ERROR_SUCCESS) {
+            continue;
+        }
+        DWORD value_count = 0;
+        DWORD max_name = 0;
+        DWORD max_data = 0;
+        if (RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, nullptr, nullptr,
+                             nullptr, &value_count, &max_name, &max_data,
+                             nullptr, nullptr) == ERROR_SUCCESS) {
+            std::wstring name(max_name + 1, L'\0');
+            std::vector<BYTE> data(max_data + 2);
+            for (DWORD index = 0; index < value_count; ++index) {
+                DWORD name_size = static_cast<DWORD>(name.size());
+                DWORD data_size = static_cast<DWORD>(data.size());
+                DWORD type = 0;
+                if (RegEnumValueW(key, index, name.data(), &name_size, nullptr,
+                                  &type, data.data(), &data_size) !=
+                    ERROR_SUCCESS) {
+                    continue;
+                }
+                std::string text =
+                    WideToUtf8(std::wstring_view(name.data(), name_size));
+                if (type == REG_SZ || type == REG_EXPAND_SZ) {
+                    text += "\n" + WideToUtf8(std::wstring_view(
+                        reinterpret_cast<const wchar_t*>(data.data()),
+                        data_size / sizeof(wchar_t)));
+                }
+                for (const auto& path : ExtractExecutablePaths(text)) {
+                    AddLauncherCandidate(path, "registry", candidates);
+                }
+            }
+        }
+        RegCloseKey(key);
+    }
+}
+
+void CollectLauncherShortcuts(std::vector<XXMILauncherCandidate>* candidates) {
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const std::vector<std::filesystem::path> roots = {
+        KnownFolder(FOLDERID_Desktop), KnownFolder(FOLDERID_PublicDesktop),
+        KnownFolder(FOLDERID_StartMenu), KnownFolder(FOLDERID_Programs),
+        KnownFolder(FOLDERID_LocalAppData)};
+    for (const auto& root : roots) {
+        if (root.empty() || !DirectoryExists(root)) continue;
+        std::error_code ec;
+        for (auto it = std::filesystem::recursive_directory_iterator(
+                 root, std::filesystem::directory_options::skip_permission_denied,
+                 ec);
+             !ec && it != std::filesystem::recursive_directory_iterator();
+             it.increment(ec)) {
+            if (it.depth() > 4) {
+                it.disable_recursion_pending();
+                continue;
+            }
+            if (!it->is_regular_file(ec)) continue;
+            if (_wcsicmp(it->path().filename().c_str(),
+                         L"XXMI Launcher.lnk") == 0) {
+                AddLauncherCandidate(ResolveShortcutTarget(it->path()),
+                                     "shortcut", candidates);
+            }
+        }
+    }
+    if (SUCCEEDED(initialized)) CoUninitialize();
+}
+
+void CollectLauncherKnownPaths(std::vector<XXMILauncherCandidate>* candidates) {
+    const std::vector<std::filesystem::path> roots = {
+        KnownFolder(FOLDERID_ProgramFiles),
+        KnownFolder(FOLDERID_ProgramFilesX86),
+        KnownFolder(FOLDERID_LocalAppData),
+        KnownFolder(FOLDERID_RoamingAppData)};
+    const DWORD drives = GetLogicalDrives();
+    for (wchar_t letter = L'A'; letter <= L'Z'; ++letter) {
+        if ((drives & (1u << (letter - L'A'))) == 0) continue;
+        const std::wstring drive = {letter, L':', L'\\'};
+        const UINT type = GetDriveTypeW(drive.c_str());
+        if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE) continue;
+        AddLauncherCandidate(std::filesystem::path(drive) / L"XXMI" /
+                                 L"Resources" / L"Bin" / L"XXMI Launcher.exe",
+                             "known path", candidates);
+        AddLauncherCandidate(std::filesystem::path(drive) / L"game" / L"XXMI" /
+                                 L"Resources" / L"Bin" / L"XXMI Launcher.exe",
+                             "known path", candidates);
+        AddLauncherCandidate(std::filesystem::path(drive) / L"Games" / L"XXMI" /
+                                 L"Resources" / L"Bin" / L"XXMI Launcher.exe",
+                             "known path", candidates);
+    }
+    for (const auto& root : roots) {
+        AddLauncherCandidate(root / L"XXMI" / L"Resources" / L"Bin" /
+                                 L"XXMI Launcher.exe",
+                             "known path", candidates);
+    }
+}
+
+void ScanRootsForLauncher(std::atomic_bool* cancel,
+                          std::vector<XXMILauncherCandidate>* candidates) {
+    std::vector<std::filesystem::path> roots = {
+        KnownFolder(FOLDERID_ProgramFiles),
+        KnownFolder(FOLDERID_ProgramFilesX86),
+        KnownFolder(FOLDERID_LocalAppData),
+        KnownFolder(FOLDERID_RoamingAppData)};
+    const DWORD drives = GetLogicalDrives();
+    for (wchar_t letter = L'A'; letter <= L'Z'; ++letter) {
+        if ((drives & (1u << (letter - L'A'))) == 0) continue;
+        const std::wstring drive = {letter, L':', L'\\'};
+        const UINT type = GetDriveTypeW(drive.c_str());
+        if (type == DRIVE_FIXED || type == DRIVE_REMOVABLE) {
+            roots.emplace_back(drive);
+        }
+    }
+    std::set<std::wstring> scanned;
+    for (const auto& root : roots) {
+        if (root.empty() || (cancel && cancel->load())) continue;
+        if (!scanned.insert(ToLower(root.lexically_normal().wstring())).second) {
+            continue;
+        }
+        std::error_code ec;
+        for (auto it = std::filesystem::recursive_directory_iterator(
+                 root, std::filesystem::directory_options::skip_permission_denied,
+                 ec);
+             !ec && it != std::filesystem::recursive_directory_iterator();
+             it.increment(ec)) {
+            if (cancel && cancel->load()) return;
+            if (it.depth() > 6) {
+                it.disable_recursion_pending();
+                continue;
+            }
+            if (!it->is_regular_file(ec)) continue;
+            if (_wcsicmp(it->path().filename().c_str(),
+                         L"XXMI Launcher.exe") == 0) {
+                AddLauncherCandidate(it->path(), "deep scan", candidates);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+namespace {
+
+std::vector<std::filesystem::path> ExtractQuotedDirectories(std::string_view text);
+
+std::vector<std::filesystem::path> ExtractGameRoots(
+    std::string_view text, const std::vector<XXMIModuleDefinition>& modules,
+    std::wstring_view module) {
+    std::vector<std::filesystem::path> result;
+    const auto* definition = FindModuleDefinition(modules, module);
+    if (!definition) return result;
+    const std::string lower_text = ToLower(std::string(text));
+    std::set<std::wstring> seen;
+    for (const auto& directory : definition->required_game_directories) {
+        const std::string needle = ToLower(WideToUtf8(directory));
+        if (needle.empty()) continue;
+        size_t position = lower_text.find(needle);
+        while (position != std::string::npos) {
+            size_t start = position;
+            while (start >= 2) {
+                if (std::isalpha(static_cast<unsigned char>(text[start - 2])) &&
+                    text[start - 1] == ':') {
+                    start -= 2;
+                    break;
+                }
+                if (start == 0) break;
+                --start;
+            }
+            if (start < position &&
+                (text[start + 2] == '\\' || text[start + 2] == '/')) {
+                const auto path = std::filesystem::path(
+                    Utf8ToWide(text.substr(start, position - start))).lexically_normal();
+                if (DirectoryExists(path)) {
+                    const auto key = ToLower(path.wstring());
+                    if (seen.insert(key).second) result.push_back(path);
+                }
+            }
+            position = lower_text.find(needle, position + needle.size());
+        }
+    }
+    return result;
+}
+
+void AddTextFileCandidates(const std::vector<XXMIModuleDefinition>& modules,
+                           std::wstring_view module,
+                           const std::filesystem::path& file,
+                           const std::filesystem::path& xxmi_exe,
+                           std::string_view source,
+                           std::vector<XXMIGameCandidate>* candidates) {
+    if (!FileExists(file)) return;
+    if (const auto text = ReadUtf8(file)) {
+        for (const auto& path : ExtractExecutablePaths(*text)) {
+            AddCandidate(modules, path, xxmi_exe, source, candidates);
+        }
+        for (const auto& path : ExtractQuotedDirectories(*text)) {
+            AddFolderCandidates(modules, module, path, xxmi_exe, source, candidates);
+        }
+        for (const auto& path : ExtractGameRoots(*text, modules, module)) {
+            AddFolderCandidates(modules, module, path, xxmi_exe, source, candidates);
+        }
+    }
+}
+
+void CollectLogCandidates(const std::vector<XXMIModuleDefinition>& modules,
+                          std::wstring_view module,
+                          const std::filesystem::path& xxmi_exe,
+                          std::vector<XXMIGameCandidate>* candidates) {
+    const auto local = KnownFolder(FOLDERID_LocalAppData);
+    const auto local_low = local.parent_path() / L"LocalLow";
+    std::vector<std::filesystem::path> files;
+    if (module == L"GIMI") {
+        files = {local_low / L"miHoYo" / L"Genshin Impact" / L"output_log.txt",
+                 local_low / L"miHoYo" / L"Genshin Impact" / L"output_log.txt.last"};
+    } else if (module == L"HIMI") {
+        files = {local_low / L"miHoYo" / L"Honkai Impact 3rd" / L"output_log.txt"};
+    } else if (module == L"SRMI") {
+        files = {local_low / L"Cognosphere" / L"Star Rail" / L"Player.log",
+                 local_low / L"Cognosphere" / L"Star Rail" / L"Player-prev.log",
+                 local_low / L"Cognosphere" / L"Star Rail" / L"output_log.txt"};
+    } else if (module == L"ZZMI") {
+        files = {local_low / L"miHoYo" / L"ZenlessZoneZero" / L"Player.log",
+                 local_low / L"miHoYo" / L"ZenlessZoneZero" / L"Player-prev.log",
+                 local_low / L"miHoYo" / L"ZenlessZoneZero" / L"output_log.txt"};
+    } else if (module == L"EFMI") {
+        files = {local_low / L"Gryphline" / L"Endfield" / L"Player.log"};
+    }
+    for (const auto& file : files) AddTextFileCandidates(
+        modules, module, file, xxmi_exe, "game log", candidates);
+
+    const auto hyp = KnownFolder(FOLDERID_RoamingAppData) / L"Cognosphere" / L"HYP";
+    std::error_code ec;
+    for (auto it = std::filesystem::recursive_directory_iterator(
+             hyp, std::filesystem::directory_options::skip_permission_denied, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        if (it.depth() > 5) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        if (it->is_regular_file(ec) && _wcsicmp(it->path().filename().c_str(),
+                                                 L"gamedata.dat") == 0) {
+            AddTextFileCandidates(modules, module, it->path(), xxmi_exe, "HoyoPlay",
+                                  candidates);
+        }
+    }
+
+    const auto kuro = KnownFolder(FOLDERID_RoamingAppData) / L"KRLauncher";
+    for (auto it = std::filesystem::recursive_directory_iterator(
+             kuro, std::filesystem::directory_options::skip_permission_denied, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        if (it.depth() > 5) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        if (!it->is_regular_file(ec) ||
+            _wcsicmp(it->path().filename().c_str(), L"kr_starter_game.json") != 0) {
+            continue;
+        }
+        if (const auto document = ReadJson(it->path()); document &&
+            document->contains("path") && (*document)["path"].is_string()) {
+            const auto path = std::filesystem::path(
+                Utf8ToWide((*document)["path"].get<std::string>()));
+            AddCandidate(modules, path, xxmi_exe, "Kuro launcher", candidates);
+            AddFolderCandidates(modules, module, path, xxmi_exe, "Kuro launcher",
+                                candidates);
+        }
+    }
+}
+
+}  // namespace
+
+namespace {
+
+std::vector<std::filesystem::path> ExtractQuotedDirectories(std::string_view text) {
+    std::vector<std::filesystem::path> result;
+    std::set<std::wstring> seen;
+    for (size_t index = 0; index + 2 < text.size(); ++index) {
+        if (!std::isalpha(static_cast<unsigned char>(text[index])) ||
+            text[index + 1] != ':' ||
+            (text[index + 2] != '\\' && text[index + 2] != '/')) {
+            continue;
+        }
+        size_t end = text.find_first_of("\"\r\n", index + 3);
+        if (end == std::string_view::npos) end = text.size();
+        const auto path = std::filesystem::path(
+            Utf8ToWide(text.substr(index, end - index))).lexically_normal();
+        if (!DirectoryExists(path)) continue;
+        const auto key = ToLower(path.wstring());
+        if (seen.insert(key).second) result.push_back(path);
+        index = end == 0 ? end : end - 1;
+    }
+    return result;
+}
+
+void CollectSteamCandidates(const std::vector<XXMIModuleDefinition>& modules,
+                            std::wstring_view module,
+                            const std::filesystem::path& xxmi_exe,
+                            std::vector<XXMIGameCandidate>* candidates) {
+    std::vector<std::filesystem::path> steam_roots;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", 0, KEY_READ,
+                      &key) == ERROR_SUCCESS) {
+        for (const wchar_t* value_name : {L"SteamPath", L"SteamExe"}) {
+            std::wstring value(32768, L'\0');
+            DWORD size = static_cast<DWORD>(value.size() * sizeof(wchar_t));
+            DWORD type = 0;
+            if (RegQueryValueExW(key, value_name, nullptr, &type,
+                                 reinterpret_cast<LPBYTE>(value.data()), &size) ==
+                ERROR_SUCCESS) {
+                value.resize(size / sizeof(wchar_t));
+                auto path = std::filesystem::path(value);
+                if (FileExists(path)) path = path.parent_path();
+                if (DirectoryExists(path)) steam_roots.push_back(path);
+            }
+        }
+        RegCloseKey(key);
+    }
+    const auto program_files = KnownFolder(FOLDERID_ProgramFilesX86);
+    if (!program_files.empty()) {
+        const auto fallback = program_files / L"Steam";
+        if (DirectoryExists(fallback)) steam_roots.push_back(fallback);
+    }
+
+    std::set<std::wstring> libraries;
+    for (const auto& root : steam_roots) {
+        libraries.insert(ToLower(root.wstring()));
+        for (const auto& manifest : {root / L"steamapps" / L"libraryfolders.vdf",
+                                     root / L"config" / L"libraryfolders.vdf"}) {
+            if (!FileExists(manifest)) continue;
+            if (const auto text = ReadUtf8(manifest)) {
+                for (const auto& library : ExtractQuotedDirectories(*text)) {
+                    libraries.insert(ToLower(library.wstring()));
+                }
+            }
+        }
+    }
+    for (const auto& raw : libraries) {
+        const std::filesystem::path library(raw);
+        const auto common = library / L"steamapps" / L"common";
+        if (!DirectoryExists(common)) continue;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(
+                 common, std::filesystem::directory_options::skip_permission_denied, ec)) {
+            if (ec) break;
+            if (entry.is_directory(ec)) {
+                AddFolderCandidates(modules, module, entry.path(), xxmi_exe, "Steam",
+                                    candidates);
+            }
+        }
+    }
+}
+
+void CollectEpicCandidates(const std::vector<XXMIModuleDefinition>& modules,
+                           std::wstring_view module,
+                           const std::filesystem::path& xxmi_exe,
+                           std::vector<XXMIGameCandidate>* candidates) {
+    const auto data = ReadJson(KnownFolder(FOLDERID_ProgramData) / L"Epic" /
+                               L"UnrealEngineLauncher" / L"LauncherInstalled.dat");
+    if (!data || !data->contains("InstallationList") ||
+        !(*data)["InstallationList"].is_array()) return;
+    for (const auto& item : (*data)["InstallationList"]) {
+        if (!item.is_object() || !item.contains("InstallLocation") ||
+            !item["InstallLocation"].is_string()) continue;
+        const auto folder = std::filesystem::path(
+            Utf8ToWide(item["InstallLocation"].get<std::string>()));
+        AddFolderCandidates(modules, module, folder, xxmi_exe, "Epic", candidates);
+    }
+}
+
+void CollectPlatformCandidates(const std::vector<XXMIModuleDefinition>& modules,
+                               std::wstring_view module,
+                               const std::filesystem::path& xxmi_exe,
+                               std::vector<XXMIGameCandidate>* candidates) {
+    CollectSteamCandidates(modules, module, xxmi_exe, candidates);
+    CollectEpicCandidates(modules, module, xxmi_exe, candidates);
+}
+
 }  // namespace
 
 std::optional<std::filesystem::path> XXMIScanner::FindGame(
@@ -1820,6 +2592,169 @@ std::optional<std::filesystem::path> XXMIScanner::FindGameDeep(
         }
     }
     return std::nullopt;
+}
+
+namespace {
+
+std::vector<std::filesystem::path> ScanRootsForModule(
+    const std::vector<XXMIModuleDefinition>& modules, std::wstring_view module,
+    const std::filesystem::path& xxmi_exe, std::atomic_bool* cancel,
+    std::vector<XXMIGameCandidate>* candidates) {
+    const auto* definition = FindModuleDefinition(modules, module);
+    if (!definition) return {};
+    std::vector<std::wstring> names = definition->game_exe_names;
+    names.insert(names.end(), definition->process_exe_names.begin(),
+                 definition->process_exe_names.end());
+    std::set<std::wstring> wanted;
+    for (const auto& name : names) wanted.insert(ToLower(name));
+
+    std::vector<std::filesystem::path> roots = {
+        KnownFolder(FOLDERID_ProgramFiles),
+        KnownFolder(FOLDERID_ProgramFilesX86),
+        KnownFolder(FOLDERID_LocalAppData),
+        KnownFolder(FOLDERID_RoamingAppData),
+    };
+    if (!xxmi_exe.empty()) roots.push_back(XxmiRootFromExe(xxmi_exe));
+    const DWORD drives = GetLogicalDrives();
+    for (wchar_t letter = L'A'; letter <= L'Z'; ++letter) {
+        if ((drives & (1u << (letter - L'A'))) == 0) continue;
+        const std::wstring drive = {letter, L':', L'\\'};
+        if (GetDriveTypeW(drive.c_str()) == DRIVE_FIXED ||
+            GetDriveTypeW(drive.c_str()) == DRIVE_REMOVABLE) {
+            roots.emplace_back(drive);
+        }
+    }
+
+    std::set<std::wstring> scanned;
+    for (const auto& root : roots) {
+        if (root.empty() || (cancel && cancel->load())) continue;
+        if (!scanned.insert(ToLower(root.lexically_normal().wstring())).second) continue;
+        std::error_code ec;
+        for (auto it = std::filesystem::recursive_directory_iterator(
+                 root, std::filesystem::directory_options::skip_permission_denied, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            if (cancel && cancel->load()) return {};
+            if (it.depth() > 6) {
+                it.disable_recursion_pending();
+                continue;
+            }
+            if (it->is_directory(ec) && IsSkippedDirectory(it->path())) {
+                it.disable_recursion_pending();
+                continue;
+            }
+            if (it->is_regular_file(ec) && wanted.contains(ToLower(it->path().filename().wstring()))) {
+                AddCandidate(modules, it->path(), xxmi_exe, "deep scan", candidates);
+            }
+            if (ec) ec.clear();
+        }
+    }
+    return {};
+}
+
+void FilterModule(std::wstring_view module, std::vector<XXMIGameCandidate>* candidates) {
+    const auto wanted = ToLower(module);
+    candidates->erase(
+        std::remove_if(candidates->begin(), candidates->end(), [&](const auto& value) {
+            return ToLower(Utf8ToWide(value.module)) != wanted;
+        }),
+        candidates->end());
+}
+
+}  // namespace
+
+std::vector<XXMIGameCandidate> XXMIScanner::FindGames(
+    std::wstring_view module,
+    const std::vector<XXMIModuleDefinition>& modules,
+    std::wstring_view xxmi_exe, std::atomic_bool* cancel) {
+    std::vector<XXMIGameCandidate> candidates;
+    const std::filesystem::path exe(xxmi_exe);
+    CollectConfigCandidates(modules, module, exe, &candidates);
+    CollectRegistryCandidates(modules, exe, &candidates);
+    CollectKnownCandidates(modules, module, exe, cancel, &candidates);
+    FilterModule(module, &candidates);
+    return candidates;
+}
+
+std::vector<XXMIGameCandidate> XXMIScanner::FindGamesDeep(
+    std::wstring_view module,
+    const std::vector<XXMIModuleDefinition>& modules,
+    std::wstring_view xxmi_exe, std::atomic_bool* cancel) {
+    std::vector<XXMIGameCandidate> candidates = FindGames(module, modules, xxmi_exe, cancel);
+    const std::filesystem::path exe(xxmi_exe);
+    CollectLogCandidates(modules, module, exe, &candidates);
+    CollectPlatformCandidates(modules, module, exe, &candidates);
+    FilterModule(module, &candidates);
+    if (candidates.empty() && !(cancel && cancel->load())) {
+        ScanRootsForModule(modules, module, exe, cancel, &candidates);
+        FilterModule(module, &candidates);
+    }
+    return candidates;
+}
+
+std::vector<XXMILauncherCandidate> XXMIScanner::FindLaunchersDeep(
+    const std::vector<std::filesystem::path>& seeds,
+    std::atomic_bool* cancel) {
+    std::vector<XXMILauncherCandidate> candidates;
+    for (const auto& seed : seeds) {
+        AddLauncherCandidate(seed, "existing config", &candidates);
+    }
+    CollectLauncherRegistry(&candidates);
+    CollectLauncherShortcuts(&candidates);
+    CollectLauncherKnownPaths(&candidates);
+    if (candidates.empty() && !(cancel && cancel->load())) {
+        ScanRootsForLauncher(cancel, &candidates);
+    }
+    candidates.erase(
+        std::remove_if(candidates.begin(), candidates.end(), [](const auto& value) {
+            return !XXMIScanner::ValidateLauncher(value.program);
+        }),
+        candidates.end());
+    return candidates;
+}
+
+bool XXMIScanner::ValidateLauncher(const std::filesystem::path& program,
+                                   std::filesystem::path* root) {
+    if (!FileExists(program) ||
+        _wcsicmp(program.filename().c_str(), L"XXMI Launcher.exe") != 0) {
+        return false;
+    }
+    auto current = CanonicalizedPath(program.parent_path());
+    for (int depth = 0; depth < 6 && !current.empty(); ++depth) {
+        if (DirectoryExists(current / L"Resources") ||
+            FileExists(current / L"XXMI Launcher Config.json") ||
+            DirectoryExists(current / L"GIMI") ||
+            DirectoryExists(current / L"ZZMI")) {
+            if (root) *root = current;
+            return true;
+        }
+        const auto parent = current.parent_path();
+        if (parent == current) break;
+        current = parent;
+    }
+    return false;
+}
+
+std::vector<XXMIGameCandidate> XXMIScanner::FindPresetCandidatesDeep(
+    const GamePresetDefinition& preset,
+    const std::vector<XXMIModuleDefinition>& modules,
+    std::wstring_view xxmi_exe, std::atomic_bool* cancel) {
+    const auto definition = BuildGamePresetModule(preset, modules);
+    auto candidates =
+        FindGamesDeep(Utf8ToWide(definition.module), {definition}, xxmi_exe,
+                      cancel);
+    candidates.erase(
+        std::remove_if(candidates.begin(), candidates.end(),
+                       [&](const auto& candidate) {
+                           const auto name = candidate.target_program.filename().wstring();
+                           return std::none_of(
+                               preset.candidate_exe_names.begin(),
+                               preset.candidate_exe_names.end(),
+                               [&](const auto& wanted) {
+                                   return _wcsicmp(name.c_str(), wanted.c_str()) == 0;
+                               });
+                       }),
+        candidates.end());
+    return candidates;
 }
 
 namespace {
@@ -2118,11 +3053,7 @@ bool ShaderPackManager::Recover() {
             {"legacy_migration", file_count > 0},
         };
         if (file_count == 0) {
-            std::string error;
-            if (!SetMode(Mode::Lite, true, &error)) {
-                state_error_ = error;
-                return false;
-            }
+            // Keep an empty runtime shader tree empty until the user selects a pack.
             return true;
         }
         if (file_count <= 200) {

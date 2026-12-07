@@ -17,14 +17,18 @@ tests/native/bin/
 custom_data/
 launch_config/
 MOD_loader/*
-!MOD_loader/AzurPromilia/
-!MOD_loader/AzurPromilia/**
-!MOD_loader/Client-Win64-Shipping/
-!MOD_loader/Client-Win64-Shipping/**
-!MOD_loader/Endfield/
-!MOD_loader/Endfield/**
-!MOD_loader/ZenlessZoneZero/
-!MOD_loader/ZenlessZoneZero/**
+!MOD_loader/APMI/
+!MOD_loader/APMI/**
+!MOD_loader/GIMI/
+!MOD_loader/GIMI/**
+!MOD_loader/SRMI/
+!MOD_loader/SRMI/**
+!MOD_loader/ZZMI/
+!MOD_loader/ZZMI/**
+!MOD_loader/WWMI/
+!MOD_loader/WWMI/**
+!MOD_loader/EFMI/
+!MOD_loader/EFMI/**
 MOD_loader/**/d3dx_user.ini
 
 # ── 日志 ──

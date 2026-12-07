@@ -30,6 +30,12 @@ int ShowChoiceDialog(HWND owner, std::wstring_view title,
                      std::wstring_view primary_label,
                      std::wstring_view secondary_label,
                      std::wstring_view cancel_label);
+std::optional<std::vector<std::filesystem::path>> SelectDllFilesDialog(
+    HWND owner, const Translation& translation);
+std::optional<size_t> ShowSelectionDialog(
+    HWND owner, std::wstring_view title, std::wstring_view message,
+    const std::vector<std::wstring>& items, std::wstring_view select_label,
+    std::wstring_view cancel_label);
 
 struct ProfileEditResult {
     Json config;

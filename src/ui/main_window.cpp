@@ -29,6 +29,8 @@ constexpr UINT kToggleWindow = WM_APP + 12;
 constexpr UINT kTrayCallback = WM_APP + 13;
 constexpr UINT kModPresetDone = WM_APP + 21;
 constexpr UINT kXXMIScanDone = WM_APP + 22;
+constexpr UINT kGamePresetScanDone = WM_APP + 23;
+constexpr UINT kXXMILauncherScanDone = WM_APP + 24;
 constexpr UINT kTimerWindow = 1;
 constexpr UINT kTimerGif = 2;
 constexpr int kTrayExit = 40001;
@@ -148,6 +150,45 @@ std::wstring LocalizedShaderError(const Translation& translation,
                                 L"Cannot save the shader mode state");
     }
     return Utf8ToWide(error);
+}
+
+std::wstring LocalizedLaunchLog(const Translation& translation,
+                                std::string_view text) {
+    if (text == "Waiting for target process...") {
+        return translation.GetW("cxx.launch.status.waiting_target_process",
+                                L"Waiting for target process...");
+    }
+    constexpr std::string_view injected = "Injected: ";
+    if (text.starts_with(injected)) {
+        return translation.GetW("cxx.launch.status.injected",
+                                L"Injected: ") +
+               Utf8ToWide(std::string(text.substr(injected.size())));
+    }
+    return Utf8ToWide(text);
+}
+
+std::wstring LocalizedLaunchError(const Translation& translation,
+                                  std::string_view error) {
+    if (error == "Target process did not start in time") {
+        return translation.GetW("cxx.launch.error.target_timeout",
+                                L"Target process did not start in time");
+    }
+    if (error == "The previous game process did not exit") {
+        return translation.GetW("cxx.launch.error.previous_process_running",
+                                L"The previous game process did not exit");
+    }
+    if (error == "Unexpected launch error") {
+        return translation.GetW("cxx.launch.error.unexpected",
+                                L"Unexpected launch error");
+    }
+    constexpr std::string_view multiple = "Multiple target processes found for PID chain ";
+    if (error.starts_with(multiple)) {
+        return translation.GetW("cxx.launch.error.multiple_target_processes",
+                                L"Multiple target processes were found for the launch chain.") +
+               L" " + Utf8ToWide(std::string(error.substr(multiple.size())));
+    }
+    return translation.GetW("cxx.launch.error.generic",
+                            L"Launch failed. Check the debug log for details.");
 }
 
 HICON LoadIconFromPath(IWICImagingFactory* wic_factory,
@@ -1124,6 +1165,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
                 config_menu_open_ = false;
                 mode_menu_open_ = false;
                 xxmi_menu_open_ = false;
+    game_preset_menu_open_ = false;
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
@@ -1193,9 +1235,19 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
             OnXXMIScanFinished(payload);
             return 0;
         }
+        case kGamePresetScanDone: {
+            auto* payload = reinterpret_cast<GamePresetScanPayload*>(lparam);
+            OnGamePresetScanFinished(payload);
+            return 0;
+        }
+        case kXXMILauncherScanDone: {
+            auto* payload = reinterpret_cast<XXMILauncherScanPayload*>(lparam);
+            OnXXMILauncherScanFinished(payload);
+            return 0;
+        }
         case WM_APP + 20: {
             std::unique_ptr<std::string> text(reinterpret_cast<std::string*>(lparam));
-            if (text) SetStatus(*text);
+            if (text) SetStatus(WideToUtf8(LocalizedLaunchLog(translation_, *text)));
             return 0;
         }
         case WM_APP + 30:
@@ -1281,6 +1333,8 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
             KillTimer(hwnd_, kTimerWindow);
             KillTimer(hwnd_, kTimerGif);
             xxmi_scan_cancel_ = true;
+            game_preset_scan_cancel_ = true;
+            xxmi_launcher_scan_cancel_ = true;
             StopActiveSession();
             PostQuitMessage(0);
             return 0;
@@ -1938,7 +1992,7 @@ void MainWindow::Draw() {
             summary_y += 22.0f;
         }
     }
-    if (xxmi_scanning_) {
+    if (xxmi_scanning_ || game_preset_scanning_ || xxmi_launcher_scanning_) {
         const auto cancel_rect = ScaledRect(22, 205, 132, 34);
         DrawButton({cancel_rect, Action::CancelXXMIScan},
                    translation_.GetW("dialog.cancel", L"Cancel"), false, false,
@@ -2003,7 +2057,7 @@ void MainWindow::Draw() {
                               brush_);
     if (config_menu_open_) DrawConfigMenu();
     if (mode_menu_open_) DrawModeMenu();
-    if (xxmi_menu_open_) DrawXXMIGameMenu();
+    if (xxmi_menu_open_ || game_preset_menu_open_) DrawXXMIGameMenu();
     if (keyboard_focus_visible_ &&
         keyboard_focus_rect_.right > keyboard_focus_rect_.left) {
         const auto focus_rect = D2D1::RoundedRect(
@@ -2193,6 +2247,48 @@ void MainWindow::DrawModeMenu() {
 }
 
 void MainWindow::DrawXXMIGameMenu() {
+    if (game_preset_menu_open_) {
+        const auto panel = ScaledRect(100, 70, 440, 278);
+        brush_->SetColor(D2D1::ColorF(0.035f, 0.06f, 0.12f, 0.98f));
+        render_target_->FillRoundedRectangle(
+            D2D1::RoundedRect(
+                D2D1::RectF(static_cast<float>(panel.left),
+                            static_cast<float>(panel.top),
+                            static_cast<float>(panel.right),
+                            static_cast<float>(panel.bottom)),
+                8, 8),
+            brush_);
+        const std::wstring title =
+            Localized(translation_, "game_preset.title", L"Select game");
+        brush_->SetColor(ColorText());
+        render_target_->DrawTextW(
+            title.c_str(), static_cast<UINT32>(title.size()), title_format_,
+            D2D1::RectF(static_cast<float>(panel.left) + 16,
+                        static_cast<float>(panel.top) + 8,
+                        static_cast<float>(panel.right) - 12,
+                        static_cast<float>(panel.top) + 40),
+            brush_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        const size_t count = game_presets_.size() + 1;
+        for (size_t index = 0; index < count; ++index) {
+            const int column = static_cast<int>(index % 2);
+            const int row = static_cast<int>(index / 2);
+            const auto rect = ScaledRect(116 + column * 210, 126 + row * 40,
+                                         200, 34);
+            std::wstring display;
+            if (index < game_presets_.size()) {
+                display = Localized(translation_, game_presets_[index].name_key,
+                                    Utf8ToWide(game_presets_[index].id));
+            } else {
+                display = Localized(translation_, "game_preset.custom",
+                                    L"Custom");
+            }
+            DrawButton({rect, Action::GamePreset, static_cast<int>(index)},
+                       display);
+            AddHitArea(Action::GamePreset, rect, static_cast<int>(index));
+        }
+        return;
+    }
+
     const float row_height = 36.0f;
     const float panel_height =
         72.0f + static_cast<float>(std::max<size_t>(1, xxmi_games_.size())) * 40.0f;
@@ -2233,7 +2329,6 @@ void MainWindow::DrawXXMIGameMenu() {
         y += 40.0f;
     }
 }
-
 void MainWindow::OnClick(POINT point) {
     int index = -1;
     const auto action = HitTest(point, &index);
@@ -2247,12 +2342,31 @@ void MainWindow::OnClick(POINT point) {
             }
         }
     }
+    if (game_preset_menu_open_) {
+        game_preset_menu_open_ = false;
+        if (action == Action::GamePreset && index >= 0 &&
+            index <= static_cast<int>(game_presets_.size())) {
+            if (index < static_cast<int>(game_presets_.size())) {
+                BeginGamePresetScan(pending_game_preset_mode_,
+                                    game_presets_[index]);
+            } else {
+                ContinueGamePresetTarget(pending_game_preset_mode_,
+                                        GamePresetDefinition{}, {});
+            }
+        } else {
+            SetStatus(translation_.Get("status.ready", "Ready"));
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return;
+    }
     if (xxmi_menu_open_) {
         xxmi_menu_open_ = false;
+    game_preset_menu_open_ = false;
         if (action == Action::XXMIGame && index >= 0 &&
             index < static_cast<int>(xxmi_games_.size())) {
             BeginXXMIScan(xxmi_games_[index]);
         } else {
+            SetStatus(translation_.Get("status.ready", "Ready"));
             InvalidateRect(hwnd_, nullptr, FALSE);
         }
         return;
@@ -2324,8 +2438,18 @@ void MainWindow::OnClick(POINT point) {
         case Action::CancelXXMIScan:
             if (xxmi_scanning_) {
                 xxmi_scan_cancel_ = true;
-                SetStatus(translation_.Get("status.cancelled", "Cancelled"));
+                xxmi_scanning_ = false;
             }
+            if (game_preset_scanning_) {
+                game_preset_scan_cancel_ = true;
+                game_preset_scanning_ = false;
+            }
+            if (xxmi_launcher_scanning_) {
+                xxmi_launcher_scan_cancel_ = true;
+                xxmi_launcher_scanning_ = false;
+            }
+            SetStatus(translation_.Get("status.cancelled", "Cancelled"));
+            InvalidateRect(hwnd_, nullptr, FALSE);
             break;
         case Action::Launch: StartLaunch(); break;
         case Action::FixShadow: ToggleShadowFix(); break;
@@ -2413,6 +2537,32 @@ void MainWindow::RefreshProfiles(bool preserve_selection) {
         previous = profiles_[selected_index_].config_name;
     }
     profiles_ = configs_.ListProfiles();
+    const auto presets = configs_.GamePresets();
+    bool repaired_display_names = false;
+    for (auto& profile : profiles_) {
+        if (profile.mode == "xxmi" ||
+            profile.display_name != profile.config_name) {
+            continue;
+        }
+        const auto filename = profile.game_exe.filename().wstring();
+        for (const auto& preset : presets) {
+            const bool matches = std::any_of(
+                preset.candidate_exe_names.begin(), preset.candidate_exe_names.end(),
+                [&](const auto& candidate) {
+                    return _wcsicmp(filename.c_str(), candidate.c_str()) == 0;
+                });
+            if (!matches) continue;
+            const std::wstring display =
+                Localized(translation_, preset.name_key, Utf8ToWide(preset.id));
+            if (app_.SetCustomData(profile.config_name, WideToUtf8(display),
+                                   profile.custom_icon)) {
+                profile.display_name = WideToUtf8(display);
+                repaired_display_names = true;
+            }
+            break;
+        }
+    }
+    if (repaired_display_names) profiles_ = configs_.ListProfiles();
     RebuildProfileIcons();
     std::error_code time_error;
     const auto modified =
@@ -2618,15 +2768,17 @@ void MainWindow::OnLaunchFinished(LaunchPayload* payload) {
     busy_ = false;
     if (!payload->ok) {
         active_launch_id_ = 0;
+        const std::wstring localized_error =
+            LocalizedLaunchError(translation_, payload->error);
         std::wstring status = Localized(
             translation_, "cxx.launch.status.failed", L"Launch failed: {error}");
-        status = ReplaceToken(status, L"{error}", Utf8ToWide(payload->error));
+        status = ReplaceToken(status, L"{error}", localized_error);
         SetStatus(WideToUtf8(status));
         const std::wstring dialog_message = ReplaceToken(
             translation_.GetW(
                 "cxx.launch.dialog.failed_message",
                 L"The game could not be launched.\n\n{error}"),
-            L"{error}", Utf8ToWide(payload->error));
+            L"{error}", localized_error);
         ShowError(hwnd_,
                   translation_.GetW("cxx.launch.dialog.failed_title", L"Launch failed"),
                   dialog_message);
@@ -2745,6 +2897,7 @@ void MainWindow::OpenAddMode() {
     mode_menu_open_ = !mode_menu_open_;
     config_menu_open_ = false;
     xxmi_menu_open_ = false;
+    game_preset_menu_open_ = false;
     keyboard_focus_ = -1;
     keyboard_focus_visible_ = false;
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -2805,59 +2958,29 @@ void MainWindow::OpenXXMIGameSelection(const std::filesystem::path& xxmi_exe) {
     HideTooltip();
     pending_xxmi_exe_ = xxmi_exe;
     xxmi_games_.clear();
-    auto name_key_for = [](std::string exe) {
-        exe = ToLower(std::move(exe));
-        if (exe == "yuanshen.exe") return std::string("game_name_xxmi_yuanshen");
-        if (exe == "genshinimpact.exe") return std::string("game_name_xxmi_genshin");
-        if (exe == "bh3.exe") return std::string("game_name_xxmi_bh3");
-        if (exe == "starrail.exe") return std::string("game_name_xxmi_starrail");
-        if (exe == "zenlesszonezero.exe") return std::string("game_name_xxmi_zzz");
-        if (exe == "client-win64-shipping.exe")
-            return std::string("game_name_xxmi_wuthering");
-        if (exe == "endfield.exe") return std::string("game_name_xxmi_endfield");
-        return std::string{};
-    };
-    const auto version = ReadJson(app_.resource_path(L"version.json"));
-    if (version && version->contains("xxmi_games") &&
-        (*version)["xxmi_games"].is_array()) {
-        for (const auto& item : (*version)["xxmi_games"]) {
-            if (!item.is_object() || !item.contains("exe") ||
-                !item["exe"].is_string()) {
-                continue;
-            }
-            XXMIGameOption option;
-            option.exe = item["exe"].get<std::string>();
-            if (item.contains("name_key") && item["name_key"].is_string()) {
-                option.name_key = item["name_key"].get<std::string>();
-            }
-            xxmi_games_.push_back(std::move(option));
+    for (const auto& module : configs_.XXMIModules()) {
+        if (module.module.empty()) continue;
+        if (module.module == "GIMI") {
+            xxmi_games_.push_back({"YuanShen.exe", "GIMI",
+                                   "game_name_xxmi_yuanshen"});
+            xxmi_games_.push_back({"GenshinImpact.exe", "GIMI",
+                                   "game_name_xxmi_genshin"});
+            continue;
         }
-    }
-    if (xxmi_games_.empty() && version &&
-        version->contains("xxmi_game_exe_name") &&
-        (*version)["xxmi_game_exe_name"].is_array()) {
-        for (const auto& item : (*version)["xxmi_game_exe_name"]) {
-            if (!item.is_string()) continue;
-            XXMIGameOption option;
-            option.exe = item.get<std::string>();
-            option.name_key = name_key_for(option.exe);
-            xxmi_games_.push_back(std::move(option));
+        XXMIGameOption option;
+        option.module = module.module;
+        option.name_key = module.name_key;
+        if (!module.game_exe_names.empty()) {
+            option.exe = WideToUtf8(module.game_exe_names.front());
+        } else if (!module.process_exe_names.empty()) {
+            option.exe = WideToUtf8(module.process_exe_names.front());
+        } else {
+            option.exe = module.module;
         }
-    }
-    if (xxmi_games_.empty() && version) {
-        for (const auto& [key, value] : version->items()) {
-            (void)value;
-            constexpr std::string_view prefix = "xxmi_launch_args_";
-            if (!key.starts_with(prefix) || key.size() == prefix.size()) continue;
-            XXMIGameOption option;
-            option.exe = key.substr(prefix.size()) + ".exe";
-            option.name_key = name_key_for(option.exe);
-            xxmi_games_.push_back(std::move(option));
-        }
+        xxmi_games_.push_back(std::move(option));
     }
     if (xxmi_games_.empty()) {
-        ShowError(hwnd_,
-                  translation_.GetW("dialog.error", L"Error"),
+        ShowError(hwnd_, translation_.GetW("dialog.error", L"Error"),
                   translation_.GetW(
                       "message.xxmi_no_games",
                       L"No XXMI games are defined in version.json."));
@@ -2879,18 +3002,37 @@ void MainWindow::BeginXXMIScan(const XXMIGameOption& game) {
     SetStatus(translation_.Get("message.xxmi_scanning", "Scanning game files..."));
     const std::filesystem::path xxmi_exe = pending_xxmi_exe_;
     const std::string game_exe = game.exe;
+    const std::string module = game.module;
+    const auto modules = configs_.XXMIModules();
     const std::wstring display =
         Localized(translation_, game.name_key, Utf8ToWide(game.exe));
     HWND window = hwnd_;
-    xxmi_scan_thread_ = std::thread([this, xxmi_exe, game_exe, display, window] {
-        const auto found =
-            XXMIScanner::FindGameDeep(Utf8ToWide(game_exe), xxmi_exe.wstring(),
-                                      &xxmi_scan_cancel_);
+    xxmi_scan_thread_ = std::thread([this, xxmi_exe, game_exe, module, modules,
+                                     display, window] {
+        auto candidates = XXMIScanner::FindGamesDeep(
+            Utf8ToWide(module), modules, xxmi_exe.wstring(), &xxmi_scan_cancel_);
+        if (module == "GIMI" && !game_exe.empty()) {
+            const std::wstring selected_game_exe = Utf8ToWide(game_exe);
+            candidates.erase(
+                std::remove_if(candidates.begin(), candidates.end(),
+                               [&](const XXMIGameCandidate& candidate) {
+                                   return _wcsicmp(
+                                              candidate.target_program.filename().c_str(),
+                                              selected_game_exe.c_str()) !=
+                                              0 &&
+                                          _wcsicmp(
+                                              candidate.launch_program.filename().c_str(),
+                                              selected_game_exe.c_str()) !=
+                                              0;
+                               }),
+                candidates.end());
+        }
         auto* payload = new XXMIScanPayload;
         payload->xxmi_exe = xxmi_exe;
         payload->game_exe_name = game_exe;
+        payload->module = module;
         payload->display_name = WideToUtf8(display);
-        if (found) payload->game_exe = *found;
+        payload->candidates = std::move(candidates);
         if (!PostMessageW(window, kXXMIScanDone, 0,
                           reinterpret_cast<LPARAM>(payload))) {
             delete payload;
@@ -2898,7 +3040,6 @@ void MainWindow::BeginXXMIScan(const XXMIGameOption& game) {
     });
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
-
 void MainWindow::OnXXMIScanFinished(XXMIScanPayload* payload) {
     std::unique_ptr<XXMIScanPayload> owned(payload);
     if (xxmi_scan_thread_.joinable()) xxmi_scan_thread_.join();
@@ -2909,10 +3050,66 @@ void MainWindow::OnXXMIScanFinished(XXMIScanPayload* payload) {
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
+    if (!payload->candidates.empty()) {
+        if (payload->candidates.size() == 1) {
+            const auto& candidate = payload->candidates.front();
+            std::wstring message = Localized(
+                translation_, "xxmi_selector.detected",
+                L"Detected game installation:\n\nLauncher: {launch}\nTarget: {target}");
+            message = ReplaceToken(message, L"{launch}",
+                                   candidate.launch_program.wstring());
+            message = ReplaceToken(message, L"{target}",
+                                   candidate.target_program.wstring());
+            const int choice = ShowChoiceDialog(
+                hwnd_, translation_.GetW("xxmi_selector.title", L"Select game"),
+                message,
+                translation_.GetW("game_preset.use_detected",
+                                  L"Use detected result"),
+                translation_.GetW("game_preset.manual_change",
+                                  L"Choose manually"),
+                translation_.GetW("dialog.cancel", L"Cancel"));
+            if (choice != 1001 && choice != 1002) {
+                SetStatus(translation_.Get("status.ready", "Ready"));
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
+            if (choice == 1001) payload->game_exe = candidate.target_program;
+        } else {
+            std::vector<std::wstring> labels;
+            labels.reserve(payload->candidates.size() + 1);
+            for (const auto& candidate : payload->candidates) {
+                std::wstring label = Utf8ToWide(candidate.module) + L"  " +
+                                     candidate.launch_program.filename().wstring() +
+                                     L" -> " +
+                                     candidate.target_program.filename().wstring();
+                if (!candidate.source.empty()) {
+                    label += L"  [" + Utf8ToWide(candidate.source) + L"]";
+                }
+                label += L"\n" + candidate.target_program.wstring();
+                labels.push_back(std::move(label));
+            }
+            const size_t manual_index = labels.size();
+            labels.push_back(translation_.GetW("game_preset.manual_change",
+                                               L"Choose manually"));
+            const auto selected = ShowSelectionDialog(
+                hwnd_, translation_.GetW("xxmi_selector.title", L"Select game"),
+                translation_.GetW("xxmi_selector.prompt", L"Select the game to launch:"),
+                labels, translation_.GetW("xxmi_selector.ok", L"OK"),
+                translation_.GetW("dialog.cancel", L"Cancel"));
+            if (!selected) {
+                SetStatus(translation_.Get("status.ready", "Ready"));
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
+            if (*selected < manual_index) {
+                payload->game_exe = payload->candidates[*selected].target_program;
+            }
+        }
+    }
     if (payload->game_exe.empty()) {
-        std::wstring question =
-            Localized(translation_, "message.xxmi_not_found",
-                      L"{exe} was not found. Select the game executable manually?");
+        std::wstring question = Localized(
+            translation_, "message.xxmi_not_found",
+            L"{exe} was not found. Select the game executable manually?");
         question = ReplaceToken(question, L"{exe}", Utf8ToWide(payload->game_exe_name));
         if (!Confirm(hwnd_, translation_.GetW("dialog.info", L"Information"),
                      question)) {
@@ -2940,161 +3137,473 @@ void MainWindow::OnXXMIScanFinished(XXMIScanPayload* payload) {
     const std::wstring display = Utf8ToWide(payload->display_name);
     if (created.save_error.empty() &&
         !app_.SetCustomData(created.config_name, WideToUtf8(display), "")) {
-        created.save_error =
-            "Cannot save custom configuration data: " +
-            WideToUtf8(
-                (app_.custom_data_dir() / L"custom_configs.json").wstring());
+        created.save_error = "Cannot save custom configuration data: " +
+                             WideToUtf8((app_.custom_data_dir() /
+                                         L"custom_configs.json").wstring());
     }
     created.display_name = WideToUtf8(display);
     CompleteProfileCreation(created, "message.xxmi_success",
                             L"XXMI configuration created.\nConfiguration: {path}");
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
+void MainWindow::BeginXXMILauncherScan() {
+    if (busy_ || xxmi_launcher_scanning_) return;
+    if (xxmi_launcher_scan_thread_.joinable()) xxmi_launcher_scan_thread_.join();
+    xxmi_launcher_scan_cancel_ = false;
+    xxmi_launcher_scanning_ = true;
+    SetStatus(translation_.Get("xxmi_launcher.scanning",
+                               "Scanning for XXMI Launcher.exe..."));
+    const auto app_root = app_.root();
+    HWND window = hwnd_;
+    xxmi_launcher_scan_thread_ = std::thread([this, app_root, window] {
+        AppData thread_app(app_root);
+        thread_app.Load();
+        ConfigManager thread_configs(thread_app);
+        std::vector<std::filesystem::path> seeds;
+        for (const auto& profile : thread_configs.ListProfiles()) {
+            if (!profile.data.contains("xxmi_launcher_path") ||
+                !profile.data["xxmi_launcher_path"].is_string()) {
+                continue;
+            }
+            const auto value = profile.data["xxmi_launcher_path"].get<std::string>();
+            if (!value.empty()) seeds.push_back(Utf8ToWide(value));
+        }
+        auto candidates = XXMIScanner::FindLaunchersDeep(
+            seeds, &xxmi_launcher_scan_cancel_);
+        auto* payload = new XXMILauncherScanPayload{std::move(candidates)};
+        if (!PostMessageW(window, kXXMILauncherScanDone, 0,
+                          reinterpret_cast<LPARAM>(payload))) {
+            delete payload;
+        }
+    });
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+void MainWindow::OnXXMILauncherScanFinished(XXMILauncherScanPayload* payload) {
+    std::unique_ptr<XXMILauncherScanPayload> owned(payload);
+    if (xxmi_launcher_scan_thread_.joinable()) xxmi_launcher_scan_thread_.join();
+    xxmi_launcher_scanning_ = false;
+    if (!payload || xxmi_launcher_scan_cancel_.load()) {
+        xxmi_launcher_scan_cancel_ = false;
+        SetStatus(translation_.Get("status.cancelled", "Cancelled"));
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    std::filesystem::path selected;
+    if (!payload->candidates.empty()) {
+        if (payload->candidates.size() == 1) {
+            const auto& candidate = payload->candidates.front();
+            std::wstring message = Localized(
+                translation_, "xxmi_launcher.detected",
+                L"Detected XXMI Launcher:\n\n{path}");
+            message = ReplaceToken(message, L"{path}", candidate.program.wstring());
+            const int choice = ShowChoiceDialog(
+                hwnd_, translation_.GetW("xxmi_launcher.result_title",
+                                         L"XXMI Launcher found"),
+                message,
+                translation_.GetW("game_preset.use_detected",
+                                  L"Use detected result"),
+                translation_.GetW("game_preset.manual_change",
+                                  L"Choose manually"),
+                translation_.GetW("dialog.cancel", L"Cancel"));
+            if (choice != 1001 && choice != 1002) {
+                SetStatus(translation_.Get("status.ready", "Ready"));
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
+            if (choice == 1001) selected = candidate.program;
+        } else {
+            std::vector<std::wstring> labels;
+            labels.reserve(payload->candidates.size() + 1);
+            for (const auto& candidate : payload->candidates) {
+                std::wstring label = candidate.program.wstring();
+                if (!candidate.source.empty()) {
+                    label += L"  [" + Utf8ToWide(candidate.source) + L"]";
+                }
+                labels.push_back(std::move(label));
+            }
+            const size_t manual_index = labels.size();
+            labels.push_back(translation_.GetW("game_preset.manual_change",
+                                               L"Choose manually"));
+            const auto choice = ShowSelectionDialog(
+                hwnd_, translation_.GetW("xxmi_launcher.result_title",
+                                         L"XXMI Launcher found"),
+                translation_.GetW("xxmi_launcher.choose",
+                                  L"Select the XXMI Launcher to use:"),
+                labels, translation_.GetW("game_preset.use", L"Continue"),
+                translation_.GetW("dialog.cancel", L"Cancel"));
+            if (!choice) {
+                SetStatus(translation_.Get("status.ready", "Ready"));
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
+            if (*choice < manual_index) {
+                selected = payload->candidates[*choice].program;
+            }
+        }
+    }
+    ContinueXXMILauncherSelection(selected);
+}
 
-void MainWindow::HandleMode(Action mode) {
+void MainWindow::ContinueXXMILauncherSelection(
+    const std::filesystem::path& selected_exe) {
+    std::filesystem::path selected = selected_exe;
     const std::wstring programs_filter =
         translation_.GetW("cxx.file.filter.programs", L"Programs");
-    const std::wstring dll_filter_text =
-        translation_.GetW("cxx.file.filter.dll_files", L"DLL files");
     const std::wstring all_filter =
         translation_.GetW("cxx.file.filter.all_files", L"All files");
+    const COMDLG_FILTERSPEC filters[] = {{programs_filter.c_str(), L"*.exe"},
+                                         {all_filter.c_str(), L"*.*"}};
+    while (true) {
+        if (selected.empty()) {
+            const auto picked = PickFile(
+                hwnd_, translation_.GetW("cxx.file.select_xxmi",
+                                         L"Select XXMI Launcher.exe")
+                           .c_str(),
+                filters, 2);
+            if (!picked) {
+                SetStatus(translation_.Get("status.ready", "Ready"));
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
+            selected = *picked;
+        }
+        if (XXMIScanner::ValidateLauncher(selected)) {
+            OpenXXMIGameSelection(selected);
+            return;
+        }
+        ShowError(hwnd_, translation_.GetW("dialog.error", L"Error"),
+                  translation_.GetW(
+                      "message.xxmi_invalid",
+                      L"The selected file is not a valid XXMI Launcher.exe."));
+        selected.clear();
+    }
+}
+void MainWindow::OpenGamePresetSelection(Action mode) {
+    if (busy_ || game_preset_scanning_) return;
+    game_presets_ = configs_.GamePresets();
+    pending_game_preset_mode_ = mode;
+    mode_menu_open_ = false;
+    config_menu_open_ = false;
+    xxmi_menu_open_ = false;
+    game_preset_menu_open_ = false;
+    game_preset_menu_open_ = true;
+    SetStatus(translation_.Get("game_preset.prompt", "Select a game preset:"));
+    keyboard_focus_ = -1;
+    keyboard_focus_visible_ = false;
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+void MainWindow::BeginGamePresetScan(
+    Action mode, const GamePresetDefinition& preset) {
+    if (game_preset_scanning_) return;
+    if (game_preset_scan_thread_.joinable()) game_preset_scan_thread_.join();
+    game_preset_scan_cancel_ = false;
+    game_preset_scanning_ = true;
+    SetStatus(translation_.Get("game_preset.scanning",
+                               "Scanning for the selected game..."));
+    const auto modules = configs_.XXMIModules();
+    const auto app_root = app_.root();
+    HWND window = hwnd_;
+    const auto preset_copy = preset;
+    game_preset_scan_thread_ =
+        std::thread([this, mode, preset_copy, modules, app_root, window] {
+            AppData thread_app(app_root);
+            thread_app.Load();
+            ConfigManager thread_configs(thread_app);
+            auto candidates = XXMIScanner::FindPresetCandidatesDeep(
+                preset_copy, modules, L"", &game_preset_scan_cancel_);
+            std::set<std::wstring> seen;
+            for (const auto& candidate : candidates) {
+                seen.insert(ToLower(candidate.target_program.wstring()));
+            }
+            for (const auto& profile : thread_configs.ListProfiles()) {
+                const auto resolved = ResolveGamePresetTarget(
+                    preset_copy, modules, profile.game_exe);
+                if (!resolved) continue;
+                const auto key = ToLower(resolved->target_program.wstring());
+                if (!seen.insert(key).second) continue;
+                candidates.push_back({
+                    resolved->module, resolved->game_root,
+                    resolved->launch_program, resolved->target_program,
+                    "existing config"});
+            }
+            auto* payload = new GamePresetScanPayload{
+                mode, preset_copy, std::move(candidates)};
+            if (!PostMessageW(window, kGamePresetScanDone, 0,
+                              reinterpret_cast<LPARAM>(payload))) {
+                delete payload;
+            }
+        });
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::OnGamePresetScanFinished(GamePresetScanPayload* payload) {
+    std::unique_ptr<GamePresetScanPayload> owned(payload);
+    if (game_preset_scan_thread_.joinable()) game_preset_scan_thread_.join();
+    game_preset_scanning_ = false;
+    if (!payload || game_preset_scan_cancel_.load()) {
+        game_preset_scan_cancel_ = false;
+        SetStatus(translation_.Get("status.cancelled", "Cancelled"));
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    std::filesystem::path selected_exe;
+    if (payload->candidates.empty()) {
+        ContinueGamePresetTarget(payload->mode, payload->preset, {});
+        return;
+    }
+    if (payload->candidates.size() == 1) {
+        const auto& candidate = payload->candidates.front();
+        std::wstring message = Localized(
+            translation_, "game_preset.detected",
+            L"Detected game installation:\n\nLauncher: {launch}\nTarget: {target}");
+        message = ReplaceToken(message, L"{launch}",
+                               candidate.launch_program.wstring());
+        message = ReplaceToken(message, L"{target}",
+                               candidate.target_program.wstring());
+        const int choice = ShowChoiceDialog(
+            hwnd_, Localized(translation_, "game_preset.result_title",
+                              L"Game found"),
+            message, translation_.GetW("game_preset.use_detected",
+                                       L"Use detected result"),
+            translation_.GetW("game_preset.manual_change", L"Choose manually"),
+            translation_.GetW("dialog.cancel", L"Cancel"));
+        if (choice != 1001 && choice != 1002) {
+            SetStatus(translation_.Get("status.ready", "Ready"));
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (choice == 1001) selected_exe = candidate.target_program;
+    } else {
+        std::vector<std::wstring> labels;
+        labels.reserve(payload->candidates.size() + 1);
+        for (const auto& candidate : payload->candidates) {
+            std::wstring label =
+                candidate.launch_program.filename().wstring() + L" -> " +
+                candidate.target_program.filename().wstring();
+            if (!candidate.source.empty()) {
+                label += L"  [" + Utf8ToWide(candidate.source) + L"]";
+            }
+            label += L"\n" + candidate.target_program.wstring();
+            labels.push_back(std::move(label));
+        }
+        const size_t manual_index = labels.size();
+        labels.push_back(translation_.GetW("game_preset.manual_change",
+                                           L"Choose manually"));
+        const auto selected = ShowSelectionDialog(
+            hwnd_, Localized(translation_, "game_preset.result_title",
+                             L"Game found"),
+            Localized(translation_, "game_preset.choose_installation",
+                      L"Select the game installation to use:"),
+            labels, translation_.GetW("game_preset.use", L"Continue"),
+            translation_.GetW("dialog.cancel", L"Cancel"));
+        if (!selected) {
+            SetStatus(translation_.Get("status.ready", "Ready"));
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (*selected < manual_index) {
+            selected_exe = payload->candidates[*selected].target_program;
+        }
+    }
+    ContinueGamePresetTarget(payload->mode, payload->preset, selected_exe);
+}
+void MainWindow::ContinueGamePresetTarget(
+    Action mode, const GamePresetDefinition& preset,
+    const std::filesystem::path& selected_exe) {
+    const std::wstring programs_filter =
+        translation_.GetW("cxx.file.filter.programs", L"Programs");
+    const std::wstring all_filter =
+        translation_.GetW("cxx.file.filter.all_files", L"All files");
+    const std::wstring dll_filter_text =
+        translation_.GetW("cxx.file.filter.dll_files", L"DLL files");
     const COMDLG_FILTERSPEC exe_filter[] = {{programs_filter.c_str(), L"*.exe"},
                                             {all_filter.c_str(), L"*.*"}};
     const COMDLG_FILTERSPEC dll_filter[] = {{dll_filter_text.c_str(), L"*.dll"},
                                             {all_filter.c_str(), L"*.*"}};
-    if (mode == Action::ModeXXMI) {
-        while (true) {
-            auto xxmi = PickFile(
-                hwnd_,
-                translation_.GetW("cxx.file.select_xxmi",
-                                  L"Select XXMI Launcher.exe")
-                    .c_str(),
+
+    std::optional<GamePresetTarget> resolved;
+    std::filesystem::path custom_target = selected_exe;
+    if (!preset.id.empty()) {
+        const auto modules = configs_.XXMIModules();
+        if (!custom_target.empty()) {
+            resolved = ResolveGamePresetTarget(preset, modules, custom_target);
+        }
+        while (!resolved) {
+            const auto picked = PickFile(
+                hwnd_, translation_.GetW("cxx.file.select_game",
+                                         L"Select game executable")
+                           .c_str(),
                 exe_filter, 2);
-            if (!xxmi) return;
-            if (_wcsicmp(xxmi->filename().c_str(), L"XXMI Launcher.exe") == 0) {
-                OpenXXMIGameSelection(*xxmi);
+            if (!picked) {
+                SetStatus(translation_.Get("status.ready", "Ready"));
+                InvalidateRect(hwnd_, nullptr, FALSE);
                 return;
             }
-            ShowError(
-                hwnd_, translation_.GetW("dialog.error", L"Error"),
-                translation_.GetW(
-                    "message.xxmi_invalid",
-                    L"The selected file is not a valid XXMI Launcher.exe."));
+            resolved = ResolveGamePresetTarget(preset, modules, *picked);
+            if (!resolved) {
+                ShowError(hwnd_, translation_.GetW("dialog.error", L"Error"),
+                          Localized(translation_, "game_preset.invalid_target",
+                                    L"The selected executable does not match this game preset."));
+            }
         }
+        custom_target = resolved->target_program;
+    } else if (custom_target.empty()) {
+        const auto picked = PickFile(
+            hwnd_, translation_.GetW("cxx.file.select_game",
+                                     L"Select game executable")
+                       .c_str(),
+            exe_filter, 2);
+        if (!picked) {
+            SetStatus(translation_.Get("status.ready", "Ready"));
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        custom_target = *picked;
+    }
+
+    GamePresetTarget target;
+    if (resolved) {
+        target = *resolved;
+    } else {
+        target.game_root = custom_target.parent_path();
+        target.launch_program = custom_target;
+        target.target_program = custom_target;
     }
 
     if (mode == Action::ModeCustom) {
-        auto dlls = PickFiles(
-            hwnd_,
-            translation_.GetW("cxx.file.select_dlls", L"Select DLLs to inject")
-                .c_str(),
-            dll_filter, 2);
-        if (dlls.empty()) {
+        const auto dlls = SelectDllFilesDialog(hwnd_, translation_);
+        if (!dlls) {
+            SetStatus(translation_.Get("status.ready", "Ready"));
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (dlls->empty()) {
             ShowInfo(hwnd_, translation_.GetW("dialog.info", L"Information"),
                      translation_.GetW("message.custom_no_dlls",
                                        L"No DLL files were added."));
             return;
         }
-        auto game = PickFile(
-            hwnd_,
-            translation_.GetW("cxx.file.select_game", L"Select game executable")
-                .c_str(),
-            exe_filter, 2);
-        if (!game) return;
-        auto created =
-            configs_.CreateCustom(*game, dlls, mode_reshade_enabled_);
+        CreatePresetProfile(mode, target, preset, *dlls);
+    } else {
+        CreatePresetProfile(mode, target, preset, {});
+    }
+}
+void MainWindow::CreatePresetProfile(
+    Action mode, const GamePresetTarget& target,
+    const GamePresetDefinition& preset,
+    const std::vector<std::filesystem::path>& dlls) {
+    const GamePresetTarget* resolved =
+        preset.id.empty() ? nullptr : &target;
+    auto apply_preset_display_name = [&](LaunchProfile& created) {
+        if (preset.id.empty() || !created.save_error.empty()) return;
+        const std::wstring display =
+            Localized(translation_, preset.name_key, Utf8ToWide(preset.id));
+        if (!app_.SetCustomData(created.config_name, WideToUtf8(display), "")) {
+            created.save_error =
+                "Cannot save custom configuration data: " +
+                WideToUtf8((app_.custom_data_dir() / L"custom_configs.json").wstring());
+        } else {
+            created.display_name = WideToUtf8(display);
+        }
+    };
+    if (mode == Action::ModeCustom) {
+        auto created = configs_.CreateCustom(
+            target.target_program, dlls, mode_reshade_enabled_, resolved);
+        apply_preset_display_name(created);
         CompleteProfileCreation(created, "message.custom_success",
                                 L"Custom configuration created.\nConfiguration: {path}");
         return;
     }
-
-    auto game = PickFile(
-        hwnd_,
-        translation_.GetW("cxx.file.select_game", L"Select game executable").c_str(),
-        exe_filter, 2);
-    if (!game) return;
-    if (mode == Action::ModeBuiltin) {
-        const auto loader_info = configs_.ResolveBuiltinModLoader(*game);
-        DebugLog("Built-in profile requested: game=" +
-                 WideToUtf8(game->wstring()) +
-                 " loader=" + loader_info.folder_name);
-        auto loader_dll =
-            app_.mod_loader_dir() / Utf8ToWide(loader_info.folder_name) /
-            L"d3d11.dll";
-        bool has_loader = FileExists(loader_dll);
-        bool download_cancelled = false;
-        std::wstring loader_error;
-        if (!has_loader && loader_info.downloadable()) {
-            SetStatus(translation_.Get("cxx.download.starting",
-                                       "Downloading..."));
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            UpdateWindow(hwnd_);
-
-            const auto archive =
-                std::filesystem::temp_directory_path() /
-                (L"ReShadeLauncher-" +
-                 Utf8ToWide(loader_info.folder_name) + L".zip");
-            std::string download_error;
-            const bool downloaded = DownloadGitHubAsset(
-                hwnd_, translation_,
-                translation_.GetW("launch_mode.builtin", L"Built-in mode"),
-                loader_info.download_url, loader_info.download_size,
-                loader_info.sha256, archive, &download_error,
-                &download_cancelled);
-            if (downloaded) {
-                std::string install_error;
-                has_loader = mod_loaders_.InstallArchive(
-                    archive, loader_info.folder_name, &install_error);
-                if (!has_loader) {
-                    download_error = std::move(install_error);
-                    loader_error = Utf8ToWide(download_error);
-                    DebugLog("Mod loader install failed: " + download_error);
-                } else {
-                    DebugLog("Mod loader installed: " + loader_info.folder_name);
-                }
-            } else if (!download_cancelled) {
-                loader_error = Utf8ToWide(download_error);
-                DebugLog("Mod loader download failed: " + download_error);
-            }
-            std::error_code cleanup_error;
-            std::filesystem::remove(archive, cleanup_error);
-            SetStatus(translation_.Get("status.ready", "Ready"));
-        }
-        if (download_cancelled) {
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return;
-        }
-
-        auto created = configs_.CreateBuiltin(*game, mode_reshade_enabled_);
-        has_loader = created.data.value("d3d11_exists", false);
-        if (!has_loader) {
-            std::wstring message = translation_.GetW(
-                "message.builtin_no_d3d11",
-                L"No Mod loader for this game is available from GitHub. "
-                L"The target folder will be opened so you can add one "
-                L"manually.");
-            if (!loader_error.empty()) {
-                message += L"\n\n" + loader_error;
-            }
-            ShowInfo(hwnd_, translation_.GetW("dialog.info", L"Information"),
-                     message);
-            CompleteProfileCreation(
-                created, "message.builtin_success_with_d3d11",
-                L"Built-in configuration created.\nConfiguration: {path}", false);
-            OpenInExplorer(app_.mod_loader_dir() /
-                           Utf8ToWide(loader_info.folder_name));
-        } else {
-            CompleteProfileCreation(
-                created, "message.builtin_success_with_d3d11",
-                L"Built-in configuration created.\nConfiguration: {path}");
-        }
-    } else if (mode == Action::ModeGame) {
-        auto created = configs_.CreateGame(*game, mode_reshade_enabled_);
+    if (mode == Action::ModeGame) {
+        auto created = configs_.CreateGame(
+            target.target_program, mode_reshade_enabled_, resolved);
+        apply_preset_display_name(created);
         CompleteProfileCreation(created, "message.reshade_success",
                                 L"Game configuration created.\nConfiguration: {path}");
+        return;
+    }
+    if (mode != Action::ModeBuiltin) return;
+
+    const auto loader_info =
+        configs_.ResolveBuiltinModLoader(target.target_program);
+    DebugLog("Built-in profile requested: game=" +
+             WideToUtf8(target.target_program.wstring()) +
+             " loader=" + loader_info.folder_name);
+    const auto loader_dll =
+        app_.mod_loader_dir() / Utf8ToWide(loader_info.folder_name) /
+        L"d3d11.dll";
+    bool has_loader = FileExists(loader_dll);
+    bool download_cancelled = false;
+    std::wstring loader_error;
+    if (!has_loader && loader_info.downloadable()) {
+        SetStatus(translation_.Get("cxx.download.starting", "Downloading..."));
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        UpdateWindow(hwnd_);
+        const auto archive =
+            std::filesystem::temp_directory_path() /
+            (L"ReShadeLauncher-" + Utf8ToWide(loader_info.folder_name) +
+             L".zip");
+        std::string download_error;
+        const bool downloaded = DownloadGitHubAsset(
+            hwnd_, translation_,
+            translation_.GetW("launch_mode.builtin", L"Built-in mode"),
+            loader_info.download_url, loader_info.download_size,
+            loader_info.sha256, archive, &download_error, &download_cancelled);
+        if (downloaded) {
+            std::string install_error;
+            has_loader = mod_loaders_.InstallArchive(
+                archive, loader_info.folder_name, &install_error);
+            if (!has_loader) {
+                download_error = std::move(install_error);
+                loader_error = Utf8ToWide(download_error);
+                DebugLog("Mod loader install failed: " + download_error);
+            } else {
+                DebugLog("Mod loader installed: " + loader_info.folder_name);
+            }
+        } else if (!download_cancelled) {
+            loader_error = Utf8ToWide(download_error);
+            DebugLog("Mod loader download failed: " + download_error);
+        }
+        std::error_code cleanup_error;
+        std::filesystem::remove(archive, cleanup_error);
+        SetStatus(translation_.Get("status.ready", "Ready"));
+    }
+    if (download_cancelled) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    auto created = configs_.CreateBuiltin(
+        target.target_program, mode_reshade_enabled_, resolved);
+    apply_preset_display_name(created);
+    has_loader = created.data.value("d3d11_exists", false);
+    if (!has_loader) {
+        std::wstring message = translation_.GetW(
+            "message.builtin_no_d3d11",
+            L"No Mod loader for this game is available from GitHub. "
+            L"The target folder will be opened so you can add one manually.");
+        if (!loader_error.empty()) message += L"\n\n" + loader_error;
+        ShowInfo(hwnd_, translation_.GetW("dialog.info", L"Information"),
+                 message);
+        CompleteProfileCreation(
+            created, "message.builtin_success_with_d3d11",
+            L"Built-in configuration created.\nConfiguration: {path}", false);
+        OpenInExplorer(app_.mod_loader_dir() /
+                       Utf8ToWide(loader_info.folder_name));
+    } else {
+        CompleteProfileCreation(
+            created, "message.builtin_success_with_d3d11",
+            L"Built-in configuration created.\nConfiguration: {path}");
     }
 }
 
+
+void MainWindow::HandleMode(Action mode) {
+    if (mode == Action::ModeXXMI) {
+        BeginXXMILauncherScan();
+        return;
+    }
+    OpenGamePresetSelection(mode);
+}
 void MainWindow::EditSelectedProfile() {
     if (selected_index_ < 0) return;
     const auto profile = profiles_[selected_index_];

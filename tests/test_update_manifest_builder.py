@@ -41,9 +41,6 @@ def test_manifest_matches_legacy_v2_format(tmp_path):
         "b.jpg",
         "icon.ico",
         "ReShade/ReShade64.dll",
-        "ReShade/Addons",
-        "ReShade/Presets",
-        "ReShade/reshade_shaders",
         "ReShade/sound",
         "README",
     ]
@@ -51,26 +48,23 @@ def test_manifest_matches_legacy_v2_format(tmp_path):
     translations = manifest["items"][0]
     assert translations["sha256"] == hashlib.sha256(b'{"language":"zh"}\n').hexdigest()
 
-    presets = manifest["items"][6]
-    shaders = manifest["items"][7]
-    assert presets["preserve_existing"] is True
-    assert shaders["preserve_existing"] is True
-    assert shaders["files"] == [
+    sound = manifest["items"][5]
+    assert sound["files"] == [
         {
-            "path": "Shaders/Nested/Effect.fx",
-            "sha256": hashlib.sha256(b"effect\n").hexdigest(),
+            "path": "camera.wav",
+            "sha256": hashlib.sha256(b"\x00wave").hexdigest(),
         }
     ]
 
 
 def test_manifest_rejects_missing_required_source(tmp_path):
     _manifest_fixture(tmp_path)
-    (tmp_path / "ReShade" / "Addons" / "REST.ini").unlink()
-    (tmp_path / "ReShade" / "Addons").rmdir()
+    (tmp_path / "ReShade" / "sound" / "camera.wav").unlink()
+    (tmp_path / "ReShade" / "sound").rmdir()
 
     try:
         build_manifest(tmp_path)
     except FileNotFoundError as error:
-        assert "ReShade/Addons" in str(error).replace("\\", "/")
+        assert "ReShade/sound" in str(error).replace("\\", "/")
     else:
         raise AssertionError("missing manifest directory was accepted")

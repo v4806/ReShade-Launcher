@@ -8,6 +8,7 @@
 #include <uxtheme.h>
 #include <wincodec.h>
 #include <windowsx.h>
+#include <gdiplus.h>
 
 #include "core/diagnostics.h"
 #include "ui/overlay_window.h"
@@ -223,8 +224,82 @@ int Dip(UINT dpi, int value) {
     return MulDiv(value, static_cast<int>(dpi), 96);
 }
 
+struct GdiplusRuntime {
+    ULONG_PTR token = 0;
+    bool ready = false;
+
+    GdiplusRuntime() {
+        Gdiplus::GdiplusStartupInput input;
+        ready = Gdiplus::GdiplusStartup(&token, &input, nullptr) ==
+                Gdiplus::Ok;
+    }
+
+    ~GdiplusRuntime() {
+        if (ready && token) {
+            Gdiplus::GdiplusShutdown(token);
+        }
+    }
+};
+
+GdiplusRuntime& GetGdiplusRuntime() {
+    static GdiplusRuntime runtime;
+    return runtime;
+}
+
+Gdiplus::Color ToGdiplusColor(COLORREF color) {
+    return Gdiplus::Color(255, GetRValue(color), GetGValue(color),
+                          GetBValue(color));
+}
+
+bool BuildRoundedRectPath(Gdiplus::GraphicsPath& path, RECT rect, UINT dpi,
+                          int radius_dip) {
+    const float width = static_cast<float>(rect.right - rect.left);
+    const float height = static_cast<float>(rect.bottom - rect.top);
+    if (width <= 0.0f || height <= 0.0f) return false;
+
+    const float left = static_cast<float>(rect.left);
+    const float top = static_cast<float>(rect.top);
+    const float radius = static_cast<float>(std::max(0, Dip(dpi, radius_dip)));
+    const float diameter = std::min({radius * 2.0f, width, height});
+    if (diameter <= 0.5f) {
+        path.AddRectangle(Gdiplus::RectF(left, top, width, height));
+        return true;
+    }
+
+    path.AddArc(left, top, diameter, diameter, 180.0f, 90.0f);
+    path.AddArc(left + width - diameter, top, diameter, diameter, 270.0f,
+                90.0f);
+    path.AddArc(left + width - diameter, top + height - diameter, diameter,
+                diameter, 0.0f, 90.0f);
+    path.AddArc(left, top + height - diameter, diameter, diameter, 90.0f,
+                90.0f);
+    path.CloseFigure();
+    return true;
+}
+
 void DrawRoundedSurface(HDC dc, RECT rect, COLORREF fill, COLORREF border,
                         UINT dpi, int radius_dip, bool draw_border = true) {
+    if (GetGdiplusRuntime().ready) {
+        Gdiplus::Graphics graphics(dc);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        graphics.SetCompositingQuality(Gdiplus::CompositingQualityHighQuality);
+
+        Gdiplus::GraphicsPath path;
+        if (!BuildRoundedRectPath(path, rect, dpi, radius_dip)) return;
+
+        Gdiplus::SolidBrush fill_brush(ToGdiplusColor(fill));
+        graphics.FillPath(&fill_brush, &path);
+        if (draw_border) {
+            Gdiplus::Pen border_pen(
+                ToGdiplusColor(border),
+                static_cast<Gdiplus::REAL>(std::max(1, Dip(dpi, 1))));
+            border_pen.SetAlignment(Gdiplus::PenAlignmentInset);
+            graphics.DrawPath(&border_pen, &path);
+        }
+        return;
+    }
+
     HBRUSH fill_brush = CreateSolidBrush(fill);
     HPEN border_pen =
         draw_border ? CreatePen(PS_SOLID, std::max(1, Dip(dpi, 1)), border)
@@ -242,6 +317,22 @@ void DrawRoundedSurface(HDC dc, RECT rect, COLORREF fill, COLORREF border,
 
 void DrawRoundedOutline(HDC dc, RECT rect, COLORREF border, UINT dpi,
                         int radius_dip) {
+    if (GetGdiplusRuntime().ready) {
+        Gdiplus::Graphics graphics(dc);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+        Gdiplus::GraphicsPath path;
+        if (!BuildRoundedRectPath(path, rect, dpi, radius_dip)) return;
+
+        Gdiplus::Pen border_pen(
+            ToGdiplusColor(border),
+            static_cast<Gdiplus::REAL>(std::max(1, Dip(dpi, 1))));
+        border_pen.SetAlignment(Gdiplus::PenAlignmentInset);
+        graphics.DrawPath(&border_pen, &path);
+        return;
+    }
+
     HPEN pen = CreatePen(PS_SOLID, std::max(1, Dip(dpi, 1)), border);
     const HGDIOBJ old_brush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
     const HGDIOBJ old_pen = SelectObject(dc, pen);
@@ -312,6 +403,11 @@ void SetDarkWindowFrame(HWND window) {
     const COLORREF text = ColorText();
     DwmSetWindowAttribute(window, 35, &background, sizeof(background));
     DwmSetWindowAttribute(window, 36, &text, sizeof(text));
+    const DWORD corner_preference = 2;  // DWMWCP_ROUND
+    DwmSetWindowAttribute(window, 33, &corner_preference,
+                          sizeof(corner_preference));
+    const COLORREF border = ColorPanel();
+    DwmSetWindowAttribute(window, 34, &border, sizeof(border));
 }
 
 void ApplyDarkTheme(HWND control) {
@@ -1441,17 +1537,38 @@ void LoadControlValues(ProfileDialogState& state) {
         !state.config["reshade_dll"].get<std::string>().empty();
     SendMessageW(state.reshade, BM_SETCHECK,
                  reshade_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
-    SetReshadeListEntry(state.dlls, reshade_enabled);
+    if (ToLower(state.config.value("mode", std::string())) == "builtin") {
+        const std::string loader_path =
+            state.config.value("d3d11_path", std::string());
+        if (!loader_path.empty()) {
+            const std::wstring value = Utf8ToWide(loader_path);
+            if (SendMessageW(state.dlls, LB_FINDSTRINGEXACT,
+                             static_cast<WPARAM>(-1),
+                             reinterpret_cast<LPARAM>(value.c_str())) ==
+                LB_ERR) {
+                SendMessageW(state.dlls, LB_INSERTSTRING, 0,
+                             reinterpret_cast<LPARAM>(value.c_str()));
+            }
+        }
+    }
     if (state.config.contains("dll_files") && state.config["dll_files"].is_array()) {
         for (const auto& dll : state.config["dll_files"]) {
             if (!dll.is_string()) continue;
             const std::wstring value =
                 Utf8ToWide(dll.get<std::string>());
             if (IsReshadeDllValue(value)) continue;
-            SendMessageW(state.dlls, LB_ADDSTRING, 0,
-                         reinterpret_cast<LPARAM>(value.c_str()));
+            if (SendMessageW(state.dlls, LB_FINDSTRINGEXACT,
+                             static_cast<WPARAM>(-1),
+                             reinterpret_cast<LPARAM>(value.c_str())) ==
+                LB_ERR) {
+                SendMessageW(state.dlls, LB_ADDSTRING, 0,
+                             reinterpret_cast<LPARAM>(value.c_str()));
+            }
         }
     }
+    // ReShade is the required first entry for the non-custom modes. Insert it
+    // after the mode-specific loader so it remains at index 0 in the list.
+    SetReshadeListEntry(state.dlls, reshade_enabled);
     const std::string method =
         state.config.value("injection_method", std::string("direct"));
     SendMessageW(state.injection, CB_SETCURSEL, ToLower(method) == "hook" ? 1 : 0,
@@ -1886,6 +2003,27 @@ INT_PTR CALLBACK ProfileDialogProc(HWND dialog, UINT message, WPARAM wparam,
                         dlls.push_back(WideToUtf8(normalized));
                     }
                 }
+                if (ToLower(config.value("mode", std::string())) == "builtin") {
+                    std::string d3d11_path;
+                    for (const auto& dll : dlls) {
+                        if (!dll.is_string()) continue;
+                        const auto path = std::filesystem::path(
+                            Utf8ToWide(dll.get<std::string>()));
+                        if (_wcsicmp(path.filename().c_str(), L"d3d11.dll") == 0) {
+                            d3d11_path = dll.get<std::string>();
+                            break;
+                        }
+                    }
+                    if (d3d11_path.empty()) {
+                        config.erase("d3d11_path");
+                        config["d3d11_exists"] = false;
+                    } else {
+                        config["d3d11_path"] = d3d11_path;
+                        config["d3d11_exists"] =
+                            FileExists(Utf8ToWide(d3d11_path));
+                    }
+                    config["dll_list_editable"] = true;
+                }
                 config["dll_files"] = std::move(dlls);
                 if (SendMessageW(state->reshade, BM_GETCHECK, 0, 0) ==
                     BST_CHECKED) {
@@ -1975,6 +2113,376 @@ std::vector<BYTE> MakeDialogTemplate(const wchar_t* title,
     memcpy(cursor, title_text.c_str(), (title_text.size() + 1) * sizeof(wchar_t));
     return buffer;
 }
+
+struct DllListDialogState {
+    const Translation* translation = nullptr;
+    std::vector<std::filesystem::path> files;
+    HWND title = nullptr;
+    HWND list = nullptr;
+    HWND add = nullptr;
+    HWND remove = nullptr;
+    HWND clear = nullptr;
+    HWND up = nullptr;
+    HWND down = nullptr;
+    HWND next = nullptr;
+    HWND cancel = nullptr;
+    HFONT title_font = nullptr;
+    HFONT body_font = nullptr;
+    HFONT button_font = nullptr;
+    HBRUSH background = nullptr;
+    HBRUSH input_background = nullptr;
+    UINT dpi = 96;
+};
+
+constexpr int kDllList = 2101;
+constexpr int kDllAdd = 2102;
+constexpr int kDllRemove = 2103;
+constexpr int kDllClear = 2104;
+constexpr int kDllUp = 2105;
+constexpr int kDllDown = 2106;
+constexpr int kDllNext = IDOK;
+constexpr int kDllCancel = IDCANCEL;
+
+void DrawDllDialogButton(const DRAWITEMSTRUCT& item,
+                         const DllListDialogState& state, bool primary) {
+    const bool disabled = (item.itemState & ODS_DISABLED) != 0;
+    const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+    const bool hot = IsHovered(item.hwndItem, item.itemState);
+    COLORREF fill = primary
+                        ? (hot ? Blend(ColorAccent(), -10) : ColorAccent())
+                        : (pressed || hot ? ColorPanelHover() : ColorPanel());
+    COLORREF border = primary ? fill : ColorBorder();
+    COLORREF text = primary ? RGB(8, 22, 12) : ColorText();
+    if (pressed) fill = Blend(fill, -12);
+    if (disabled) {
+        fill = RGB(35, 40, 52);
+        border = RGB(62, 68, 82);
+        text = RGB(132, 139, 155);
+    }
+    FillRect(item.hDC, &item.rcItem, state.background);
+    DrawRoundedSurface(item.hDC, item.rcItem, fill, border, state.dpi, 7);
+    wchar_t label[128]{};
+    GetWindowTextW(item.hwndItem, label, static_cast<int>(std::size(label)));
+    SetBkMode(item.hDC, TRANSPARENT);
+    SetTextColor(item.hDC, text);
+    const HGDIOBJ old_font = SelectObject(item.hDC, state.button_font);
+    RECT text_rect = item.rcItem;
+    DrawTextW(item.hDC, label, -1, &text_rect,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(item.hDC, old_font);
+}
+
+void DrawDllListItem(const DRAWITEMSTRUCT& item,
+                     const DllListDialogState& state) {
+    const bool selected = (item.itemState & ODS_SELECTED) != 0;
+    const bool hot = IsHovered(item.hwndItem, item.itemState);
+    const COLORREF fill = selected ? ColorPanelHover()
+                                   : (hot ? ColorBorder() : ColorInput());
+    HBRUSH brush = CreateSolidBrush(fill);
+    FillRect(item.hDC, &item.rcItem, brush);
+    DeleteObject(brush);
+    wchar_t label[32768]{};
+    const LRESULT length = SendMessageW(item.hwndItem, LB_GETTEXTLEN,
+                                       item.itemID, 0);
+    if (length != LB_ERR && length >= 0 &&
+        length < static_cast<LRESULT>(std::size(label))) {
+        SendMessageW(item.hwndItem, LB_GETTEXT, item.itemID,
+                     reinterpret_cast<LPARAM>(label));
+    }
+    SetBkMode(item.hDC, TRANSPARENT);
+    SetTextColor(item.hDC, ColorText());
+    const HGDIOBJ old_font = SelectObject(item.hDC, state.body_font);
+    RECT text_rect = item.rcItem;
+    text_rect.left += Dip(state.dpi, 12);
+    text_rect.right -= Dip(state.dpi, 8);
+    DrawTextW(item.hDC, label, -1, &text_rect,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX |
+                  DT_END_ELLIPSIS);
+    SelectObject(item.hDC, old_font);
+}
+void RefreshDllList(DllListDialogState& state, int selected = -1) {
+    SendMessageW(state.list, LB_SETITEMHEIGHT, 0, Dip(state.dpi, 28));
+    SendMessageW(state.list, LB_RESETCONTENT, 0, 0);
+    for (const auto& file : state.files) {
+        SendMessageW(state.list, LB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(file.wstring().c_str()));
+    }
+    EnableWindow(state.remove, !state.files.empty());
+    EnableWindow(state.clear, !state.files.empty());
+    EnableWindow(state.up, state.files.size() > 1);
+    EnableWindow(state.down, state.files.size() > 1);
+    EnableWindow(state.next, !state.files.empty());
+    if (!state.files.empty()) {
+        if (selected < 0 ||
+            selected >= static_cast<int>(state.files.size())) {
+            selected = 0;
+        }
+        SendMessageW(state.list, LB_SETCURSEL, selected, 0);
+    }
+}
+
+void ClearDllSelection(DllListDialogState& state) {
+    state.files.clear();
+    RefreshDllList(state);
+}
+
+void LayoutDllDialog(DllListDialogState& state) {
+    MoveControl(state.title, state.dpi, 18, 12, 584, 30);
+    MoveControl(state.list, state.dpi, 18, 52, 584, 278);
+    const int y = 342;
+    MoveControl(state.add, state.dpi, 18, y, 86, 34);
+    MoveControl(state.remove, state.dpi, 112, y, 86, 34);
+    MoveControl(state.clear, state.dpi, 206, y, 86, 34);
+    MoveControl(state.up, state.dpi, 306, y, 44, 34);
+    MoveControl(state.down, state.dpi, 356, y, 44, 34);
+    MoveControl(state.next, state.dpi, 442, y, 80, 34);
+    MoveControl(state.cancel, state.dpi, 530, y, 72, 34);
+}
+
+void CenterDllDialog(HWND dialog, UINT dpi) {
+    CenterOverlayWindow(dialog, GetWindow(dialog, GW_OWNER), Dip(dpi, 620),
+                        Dip(dpi, 392));
+}
+
+INT_PTR CALLBACK DllListDialogProc(HWND dialog, UINT message, WPARAM wparam,
+                                   LPARAM lparam) {
+    auto* state = reinterpret_cast<DllListDialogState*>(
+        GetWindowLongPtrW(dialog, DWLP_USER));
+    if (message == WM_INITDIALOG) {
+        state = reinterpret_cast<DllListDialogState*>(lparam);
+        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(state));
+        SetWindowLongPtrW(dialog, GWL_EXSTYLE,
+                          GetWindowLongPtrW(dialog, GWL_EXSTYLE) |
+                              WS_EX_COMPOSITED);
+        SetWindowTheme(dialog, L"DarkMode_Explorer", nullptr);
+        AttachOverlayToOwner(dialog, GetWindow(dialog, GW_OWNER));
+        ConfigureOverlayWindow(dialog);
+        SetDarkWindowFrame(dialog);
+        state->dpi = GetDpiForWindow(dialog);
+        if (!state->dpi) state->dpi = 96;
+        state->title_font = CreateUiFont(state->dpi, 13, FW_SEMIBOLD);
+        state->body_font = CreateUiFont(state->dpi, 10, FW_NORMAL);
+        state->button_font = CreateUiFont(state->dpi, 10, FW_SEMIBOLD);
+        state->background = CreateSolidBrush(ColorPanel());
+        state->input_background = CreateSolidBrush(ColorInput());
+        state->title = CreateChild(
+            dialog, L"STATIC",
+            Tr(*state->translation, "dll_list.title", L"注入 DLL 列表").c_str(),
+            SS_LEFT | SS_NOPREFIX);
+        state->list = CreateChild(
+            dialog, L"LISTBOX", L"",
+            WS_TABSTOP | LBS_NOINTEGRALHEIGHT | LBS_EXTENDEDSEL |
+                LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_VSCROLL,
+            kDllList);
+        state->add = CreateChild(
+            dialog, L"BUTTON",
+            Tr(*state->translation, "dll_list.add", L"添加").c_str(),
+            WS_TABSTOP | BS_OWNERDRAW, kDllAdd);
+        state->remove = CreateChild(
+            dialog, L"BUTTON",
+            Tr(*state->translation, "dll_list.remove", L"删除").c_str(),
+            WS_TABSTOP | BS_OWNERDRAW, kDllRemove);
+        state->clear = CreateChild(
+            dialog, L"BUTTON",
+            Tr(*state->translation, "dll_list.clear", L"清空").c_str(),
+            WS_TABSTOP | BS_OWNERDRAW, kDllClear);
+        state->up = CreateChild(
+            dialog, L"BUTTON",
+            L"\u2191",
+            WS_TABSTOP | BS_OWNERDRAW, kDllUp);
+        state->down = CreateChild(
+            dialog, L"BUTTON",
+            L"\u2193",
+            WS_TABSTOP | BS_OWNERDRAW, kDllDown);
+        state->next = CreateChild(
+            dialog, L"BUTTON",
+            Tr(*state->translation, "dll_list.next", L"下一步").c_str(),
+            WS_TABSTOP | BS_OWNERDRAW, kDllNext);
+        state->cancel = CreateChild(
+            dialog, L"BUTTON",
+            Tr(*state->translation, "dialog.cancel", L"取消").c_str(),
+            WS_TABSTOP | BS_OWNERDRAW, kDllCancel);
+        HWND controls[] = {state->title, state->list, state->add, state->remove,
+                           state->clear, state->up, state->down, state->next,
+                           state->cancel};
+        for (HWND control : controls) {
+            const HFONT font = control == state->title
+                                   ? state->title_font
+                                   : (control == state->list ? state->body_font
+                                                             : state->button_font);
+            SetFont(control, font);
+            ApplyDarkTheme(control);
+            EnableHoverTracking(control);
+        }
+        LayoutDllDialog(*state);
+        RefreshDllList(*state);
+        CenterDllDialog(dialog, state->dpi);
+        SetFocus(state->list);
+        return FALSE;
+    }
+    if (!state) return FALSE;
+    switch (message) {
+        case WM_ERASEBKGND:
+            return TRUE;
+        case WM_SIZE:
+            LayoutDllDialog(*state);
+            RefreshOverlayRegion(dialog);
+            InvalidateRect(dialog, nullptr, FALSE);
+            return TRUE;
+        case WM_PAINT: {
+            PAINTSTRUCT paint{};
+            HDC dc = BeginPaint(dialog, &paint);
+            RECT client{};
+            GetClientRect(dialog, &client);
+            FillRect(dc, &client, state->background);
+            DrawRoundedSurface(dc, client, ColorPanel(), ColorBorder(),
+                               state->dpi, 8);
+            RECT list_frame{};
+            GetWindowRect(state->list, &list_frame);
+            MapWindowPoints(nullptr, dialog,
+                            reinterpret_cast<POINT*>(&list_frame), 2);
+            InflateRect(&list_frame, Dip(state->dpi, 6), Dip(state->dpi, 6));
+            DrawRoundedSurface(dc, list_frame, ColorInput(), ColorBorder(),
+                               state->dpi, 7);
+            EndPaint(dialog, &paint);
+            return TRUE;
+        }
+        case WM_DRAWITEM: {
+            const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
+            if (!item) break;
+            if (item->CtlType == ODT_LISTBOX && item->hwndItem == state->list) {
+                DrawDllListItem(*item, *state);
+                return TRUE;
+            }
+            if (item->CtlType == ODT_BUTTON) {
+                DrawDllDialogButton(*item, *state, item->CtlID == kDllNext);
+                return TRUE;
+            }
+            break;
+        }
+        case WM_MEASUREITEM: {
+            auto* item = reinterpret_cast<MEASUREITEMSTRUCT*>(lparam);
+            if (item && item->CtlType == ODT_LISTBOX) {
+                item->itemHeight = Dip(state->dpi, 28);
+                return TRUE;
+            }
+            break;
+        }
+        case WM_CTLCOLORDLG:
+            return reinterpret_cast<INT_PTR>(state->background);
+        case WM_CTLCOLORSTATIC:
+            SetTextColor(reinterpret_cast<HDC>(wparam), ColorText());
+            SetBkColor(reinterpret_cast<HDC>(wparam), ColorPanel());
+            SetBkMode(reinterpret_cast<HDC>(wparam), TRANSPARENT);
+            return reinterpret_cast<INT_PTR>(state->background);
+        case WM_CTLCOLORLISTBOX:
+            SetTextColor(reinterpret_cast<HDC>(wparam), ColorText());
+            SetBkColor(reinterpret_cast<HDC>(wparam), ColorInput());
+            return reinterpret_cast<INT_PTR>(state->input_background);
+        case WM_CTLCOLORBTN:
+            SetTextColor(reinterpret_cast<HDC>(wparam), ColorText());
+            return reinterpret_cast<INT_PTR>(state->background);
+        case WM_COMMAND: {
+            const int id = LOWORD(wparam);
+            if (id == kDllAdd) {
+                const std::wstring dll_filter = Tr(
+                    *state->translation, "cxx.file.filter.dll_files", L"DLL 文件");
+                const std::wstring all_filter = Tr(
+                    *state->translation, "cxx.file.filter.all_files", L"所有文件");
+                const COMDLG_FILTERSPEC filters[] = {
+                    {dll_filter.c_str(), L"*.dll"},
+                    {all_filter.c_str(), L"*.*"}};
+                const auto selected = PickFiles(
+                    dialog,
+                    Tr(*state->translation, "cxx.file.add_dll_files",
+                       L"请选择 DLL 文件").c_str(),
+                    filters, 2);
+                int next_selection = -1;
+                for (const auto& path : selected) {
+                    if (!FileExists(path)) continue;
+                    const auto key = ToLower(path.wstring());
+                    const bool duplicate = std::any_of(
+                        state->files.begin(), state->files.end(),
+                        [&](const auto& existing) {
+                            return ToLower(existing.wstring()) == key;
+                        });
+                    if (!duplicate) {
+                        state->files.push_back(path);
+                        next_selection = static_cast<int>(state->files.size()) - 1;
+                    }
+                }
+                if (!selected.empty()) RefreshDllList(*state, next_selection);
+                return TRUE;
+            }
+            if (id == kDllRemove) {
+                const LRESULT selected =
+                    SendMessageW(state->list, LB_GETCURSEL, 0, 0);
+                if (selected != LB_ERR &&
+                    selected < static_cast<LRESULT>(state->files.size())) {
+                    state->files.erase(state->files.begin() + selected);
+                    RefreshDllList(*state, static_cast<int>(selected));
+                }
+                return TRUE;
+            }
+            if (id == kDllClear) {
+                ClearDllSelection(*state);
+                return TRUE;
+            }
+            if (id == kDllUp || id == kDllDown) {
+                const LRESULT selected =
+                    SendMessageW(state->list, LB_GETCURSEL, 0, 0);
+                const int target = static_cast<int>(selected) +
+                                   (id == kDllUp ? -1 : 1);
+                if (selected != LB_ERR &&
+                    selected < static_cast<LRESULT>(state->files.size()) &&
+                    target >= 0 && target < static_cast<int>(state->files.size())) {
+                    std::swap(state->files[selected], state->files[target]);
+                    RefreshDllList(*state, target);
+                }
+                return TRUE;
+            }
+            if (id == kDllNext) {
+                if (state->files.empty()) return TRUE;
+                EndDialog(dialog, IDOK);
+                return TRUE;
+            }
+            if (id == kDllCancel) {
+                EndDialog(dialog, IDCANCEL);
+                return TRUE;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            EndDialog(dialog, IDCANCEL);
+            return TRUE;
+        case WM_NCDESTROY:
+            if (state->title_font) DeleteObject(state->title_font);
+            if (state->body_font) DeleteObject(state->body_font);
+            if (state->button_font) DeleteObject(state->button_font);
+            if (state->background) DeleteObject(state->background);
+            if (state->input_background) DeleteObject(state->input_background);
+            SetWindowLongPtrW(dialog, DWLP_USER, 0);
+            break;
+    }
+    return FALSE;
+}
+
+std::optional<std::vector<std::filesystem::path>> ShowDllFilesDialogInternal(
+    HWND owner, const Translation& translation) {
+    ScopedOwnerUiSuppression suppress_owner(owner);
+    DllListDialogState state;
+    state.translation = &translation;
+    const std::wstring title =
+        Tr(translation, "dll_list.title", L"注入 DLL 列表");
+    auto dialog_template = MakeDialogTemplate(title.c_str(), false);
+    const INT_PTR result = DialogBoxIndirectParamW(
+        GetModuleHandleW(nullptr),
+        reinterpret_cast<LPCDLGTEMPLATEW>(dialog_template.data()), owner,
+        DllListDialogProc, reinterpret_cast<LPARAM>(&state));
+    if (result != IDOK) return std::nullopt;
+    return state.files;
+}
+
 
 void AppendRtfText(std::string& output, std::wstring_view text) {
     for (wchar_t character : text) {
@@ -2974,6 +3482,10 @@ INT_PTR ShowMessageDialog(HWND owner, std::wstring_view title,
 
 }  // namespace
 
+std::optional<std::vector<std::filesystem::path>> SelectDllFilesDialog(
+    HWND owner, const Translation& translation) {
+    return ShowDllFilesDialogInternal(owner, translation);
+}
 std::optional<std::filesystem::path> PickFile(
     HWND owner, const wchar_t* title, const COMDLG_FILTERSPEC* filters,
     UINT filter_count) {
@@ -3130,6 +3642,42 @@ int ShowChoiceDialog(HWND owner, std::wstring_view title,
         GetModuleHandleW(nullptr),
         reinterpret_cast<LPCDLGTEMPLATEW>(dialog_template.data()), owner,
         MessageDialogProc, reinterpret_cast<LPARAM>(&state)));
+}
+
+std::optional<size_t> ShowSelectionDialog(
+    HWND owner, std::wstring_view title, std::wstring_view message,
+    const std::vector<std::wstring>& items, std::wstring_view select_label,
+    std::wstring_view cancel_label) {
+    if (items.empty()) return std::nullopt;
+    ScopedOwnerUiSuppression suppress_owner(owner);
+    std::vector<std::wstring> labels = items;
+    std::vector<TASKDIALOG_BUTTON> buttons(labels.size());
+    for (size_t index = 0; index < labels.size(); ++index) {
+        buttons[index].nButtonID = static_cast<int>(1000 + index);
+        buttons[index].pszButtonText = labels[index].c_str();
+    }
+    std::wstring title_text(title);
+    std::wstring message_text(message);
+    std::wstring content(select_label);
+    std::wstring cancel_text(cancel_label);
+    TASKDIALOGCONFIG config{};
+    config.cbSize = sizeof(config);
+    config.hwndParent = owner;
+    config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
+    config.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    config.pszWindowTitle = title_text.c_str();
+    config.pszMainInstruction = message_text.c_str();
+    config.pszContent = content.empty() ? nullptr : content.c_str();
+    config.pButtons = buttons.data();
+    config.cButtons = static_cast<UINT>(buttons.size());
+    config.nDefaultButton = 1000;
+    int selected = IDCANCEL;
+    if (FAILED(TaskDialogIndirect(&config, &selected, nullptr, nullptr)) ||
+        selected < 1000 || selected >= 1000 + static_cast<int>(items.size())) {
+        (void)cancel_text;
+        return std::nullopt;
+    }
+    return static_cast<size_t>(selected - 1000);
 }
 
 std::optional<ProfileEditResult> EditProfile(

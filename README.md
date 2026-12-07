@@ -2,11 +2,13 @@
 
 Windows 游戏 Mod 与 ReShade 启动器，使用 C++20、Win32、Direct2D 和 DirectWrite 构建。
 
+开发思路、功能模块、构建、测试和打包流程见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+
 ## 功能
 
 - 支持 XXMI、内置 Mod 加载器、ReShade 游戏和自定义 DLL 配置。
 - 默认包不包含内置 Mod 加载器；选择受支持的游戏时会从本仓库按需下载并校验安装，仓库没有对应加载器时才打开目录由用户手动放置。
-- 默认只安装精简着色器包，完整着色器和纹理包按需从 GitHub 下载。
+- 默认包保留内置游戏补丁 Addon，但不预置 Presets 或激活的着色器文件；已有 Presets 时 ReShade 首次启动会准备游戏预设，着色器包按需切换和下载。
 - 从 GitHub Releases 检查更新，校验 SHA-256 后静默安装并自动重启。
 - 保留已有的 `launch_config`、`custom_data`、Presets、Mods 和 `d3dx_user.ini`。
 
@@ -36,7 +38,7 @@ Release 只发布安装包和便携包。内置 Mod 加载器的按需下载包�
 ## 测试
 
 ```powershell
-python -m pytest tests\test_shader_pack_builder.py -q
+python -m pytest tests -q
 ctest --preset windows-x64-release --output-on-failure
 ```
 

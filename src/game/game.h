@@ -22,6 +22,7 @@ struct InjectionPlan {
     std::wstring method = L"direct";
     std::filesystem::path hook_dll;
     std::vector<std::filesystem::path> direct_dlls;
+    bool uses_reshade = false;
 };
 
 struct LaunchSession {
@@ -129,6 +130,13 @@ private:
     const AppData& app_;
 };
 
+class ReShadePresetService {
+public:
+    static bool PrepareFirstLaunch(const AppData& app,
+                                   const std::filesystem::path& game_program,
+                                   std::string* error = nullptr);
+};
+
 class ModLoaderManager {
 public:
     explicit ModLoaderManager(const AppData& app) : app_(app) {}
@@ -162,6 +170,19 @@ public:
                                  std::function<void(const std::string&)> progress = {});
 };
 
+struct XXMIGameCandidate {
+    std::string module;
+    std::filesystem::path game_root;
+    std::filesystem::path launch_program;
+    std::filesystem::path target_program;
+    std::string source;
+};
+
+struct XXMILauncherCandidate {
+    std::filesystem::path program;
+    std::string source;
+};
+
 class XXMIScanner {
 public:
     // Fast, bounded candidate scan. Safe to call from the UI thread.
@@ -172,6 +193,23 @@ public:
     static std::optional<std::filesystem::path> FindGameDeep(std::wstring_view exe_name,
                                                              std::wstring_view xxmi_exe,
                                                              std::atomic_bool* cancel);
+    static std::vector<XXMIGameCandidate> FindGames(
+        std::wstring_view module,
+        const std::vector<XXMIModuleDefinition>& modules,
+        std::wstring_view xxmi_exe, std::atomic_bool* cancel);
+    static std::vector<XXMIGameCandidate> FindGamesDeep(
+        std::wstring_view module,
+        const std::vector<XXMIModuleDefinition>& modules,
+        std::wstring_view xxmi_exe, std::atomic_bool* cancel);
+    static std::vector<XXMIGameCandidate> FindPresetCandidatesDeep(
+        const GamePresetDefinition& preset,
+        const std::vector<XXMIModuleDefinition>& modules,
+        std::wstring_view xxmi_exe, std::atomic_bool* cancel);
+    static std::vector<XXMILauncherCandidate> FindLaunchersDeep(
+        const std::vector<std::filesystem::path>& seeds,
+        std::atomic_bool* cancel);
+    static bool ValidateLauncher(const std::filesystem::path& program,
+                                 std::filesystem::path* root = nullptr);
 };
 
 class ShaderPackManager {

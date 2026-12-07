@@ -13,21 +13,29 @@ DEFAULT_BASE_URL = (
 )
 
 KNOWN_LOADERS = {
-    "AzurPromilia": {
+    "APMI": {
         "display_name": "蓝色星原",
         "exe_names": ["AzurPromilia.exe"],
     },
-    "Client-Win64-Shipping": {
+    "GIMI": {
+        "display_name": "原神",
+        "exe_names": ["YuanShen.exe", "GenshinImpact.exe"],
+    },
+    "SRMI": {
+        "display_name": "崩坏：星穹铁道",
+        "exe_names": ["StarRail.exe"],
+    },
+    "ZZMI": {
+        "display_name": "绝区零",
+        "exe_names": ["ZenlessZoneZero.exe", "ZenlessZoneZeroBeta.exe"],
+    },
+    "WWMI": {
         "display_name": "鸣潮",
         "exe_names": ["Client-Win64-Shipping.exe"],
     },
-    "Endfield": {
+    "EFMI": {
         "display_name": "明日方舟：终末地",
         "exe_names": ["Endfield.exe"],
-    },
-    "ZenlessZoneZero": {
-        "display_name": "绝区零",
-        "exe_names": ["ZenlessZoneZero.exe", "ZenlessZoneZeroBeta.exe"],
     },
 }
 

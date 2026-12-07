@@ -8,7 +8,6 @@
 #define MyAppExeName "ReShade Launcher Build.exe"
 #define MyProjectDir AddBackslash(SourcePath) + ".."
 #define MySourceDir AddBackslash(MyProjectDir) + "dist\ReShade Launcher"
-#define MyDefaultsDir AddBackslash(MyProjectDir) + "dist\ReShade Launcher Defaults"
 #define MyOutputDir AddBackslash(MyProjectDir) + "dist\release"
 
 [Setup]
@@ -100,6 +99,9 @@ Type: filesandordirs; Name: "{app}\ReShade\Shaders"
 Type: filesandordirs; Name: "{app}\ReShade\Textures"
 Type: files; Name: "{app}\ReShade\full.zip"
 Type: files; Name: "{app}\ReShade\Addons\ReshadeEffectShaderToggler.addon64"
+Type: files; Name: "{app}\ReShade\Addons\REST.addon64"
+Type: files; Name: "{app}\ReShade\Addons\REST_Endfield.ini"
+Type: files; Name: "{app}\ReShade\Addons\REST_ZenlessZoneZero.ini"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
@@ -109,12 +111,7 @@ Name: "{app}\MOD_loader"
 
 [Files]
 ; Program payload: these files are always replaced on upgrade.
-Source: "{#MySourceDir}\ReShade\Addons\*.ini"; DestDir: "{app}\ReShade\Addons"; Flags: onlyifdoesntexist uninsneveruninstall
-Source: "{#MySourceDir}\*"; DestDir: "{app}"; Excludes: "ReShade\Addons\*.ini"; Flags: ignoreversion recursesubdirs createallsubdirs
-
-; Preserved content: only seed defaults when a user copy does not already exist.
-Source: "{#MyDefaultsDir}\ReShade\Presets\*"; DestDir: "{app}\ReShade\Presets"; Flags: onlyifdoesntexist uninsneveruninstall recursesubdirs createallsubdirs skipifsourcedoesntexist
-Source: "{#MyDefaultsDir}\ReShade\reshade_shaders\*"; DestDir: "{app}\ReShade\reshade_shaders"; Flags: onlyifdoesntexist uninsneveruninstall recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 ; Installation help is selected by the setup language.
 Source: "{#MySourceDir}\README\instructions_chs.txt"; DestDir: "{app}\README"; DestName: "instructions.txt"; Languages: chinesesimp; Flags: ignoreversion

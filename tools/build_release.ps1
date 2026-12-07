@@ -15,7 +15,6 @@ $presetName = "windows-x64-$configurationKey"
 $buildDir = Join-Path $root "build\$configurationKey"
 $distDir = Join-Path $root "dist"
 $stageDir = Join-Path $distDir "ReShade Launcher"
-$defaultsDir = Join-Path $distDir "ReShade Launcher Defaults"
 $releaseDir = Join-Path $distDir "release"
 $portableDir = Join-Path $distDir "portable"
 
@@ -417,7 +416,6 @@ foreach ($requiredPath in @($mainExe, $debugExe, $debugPdb, $updaterExe)) {
 }
 
 Reset-GeneratedDirectory -Path $stageDir
-Reset-GeneratedDirectory -Path $defaultsDir
 Reset-GeneratedDirectory -Path $releaseDir
 
 Copy-FileIfPresent -Source $mainExe -DestinationDirectory $stageDir
@@ -453,6 +451,7 @@ Copy-FileIfPresent `
     -DestinationDirectory (Join-Path $stageDir "licenses\3dmloader")
 
 $preservedReShadeDirectories = @(
+    "Addons",
     "Presets",
     "reshade_config",
     "reshade_shaders",
@@ -470,12 +469,12 @@ Copy-FilteredTree `
     }
 
 Copy-Tree `
-    -Source (Join-Path $root "README") `
-    -Destination (Join-Path $stageDir "README")
+    -Source (Join-Path $root "ReShade\Addons") `
+    -Destination (Join-Path $stageDir "ReShade\Addons")
 
 Copy-Tree `
-    -Source (Join-Path $root "ReShade\Presets") `
-    -Destination (Join-Path $defaultsDir "ReShade\Presets")
+    -Source (Join-Path $root "README") `
+    -Destination (Join-Path $stageDir "README")
 
 $protectedStagePaths = @(
     "launch_config",
@@ -578,12 +577,6 @@ Copy-Item `
     -Destination (Join-Path $shaderPackDir "full.json") `
     -Force
 
-$liteShaderDir = Join-Path $defaultsDir "ReShade\reshade_shaders"
-Expand-ZipEntries `
-    -ZipPath (Join-Path $shaderBuildDir "lite.zip") `
-    -Destination $liteShaderDir `
-    -Exclude @("pack.json")
-
 $issPath = Join-Path $root "packaging\ReShade-Launcher.iss"
 Invoke-Checked $iscc @("/DMyAppVersion=$appVersion", $issPath) $root
 
@@ -600,12 +593,6 @@ Copy-FilteredTree `
         param($relativePath)
         return $relativePath.Replace('\', '/') -ine "shader-packs/full.zip"
     }
-Copy-Tree `
-    -Source (Join-Path $defaultsDir "ReShade\Presets") `
-    -Destination (Join-Path $portableDir "ReShade\Presets")
-Copy-Tree `
-    -Source $liteShaderDir `
-    -Destination (Join-Path $portableDir "ReShade\reshade_shaders")
 Copy-FileIfPresent `
     -Source (Join-Path $root "3dmloader.dll") `
     -DestinationDirectory (Join-Path $portableDir "_internal")
@@ -658,10 +645,6 @@ try {
         @{
             Source = (Join-Path $root "ReShade\sound")
             Prefix = "ReShade/sound"
-        },
-        @{
-            Source = (Join-Path $root "ReShade\Presets")
-            Prefix = "ReShade/Presets"
         }
     )) {
         Get-ChildItem -LiteralPath $assetRoot.Source -Recurse -File | ForEach-Object {
@@ -675,45 +658,16 @@ try {
         }
     }
 
-    $liteArchive = [IO.Compression.ZipFile]::OpenRead((Join-Path $shaderBuildDir "lite.zip"))
-    try {
-        $expectedLiteEntries = @(
-            $liteArchive.Entries |
-                Where-Object {
-                    -not [string]::IsNullOrEmpty($_.Name) -and
-                    $_.FullName -ine "pack.json"
-                } |
-                ForEach-Object { "ReShade/reshade_shaders/$($_.FullName)" }
-        )
-    }
-    finally {
-        $liteArchive.Dispose()
-    }
-
-    $actualLiteEntries = @(
-        $portableEntries |
-            Where-Object {
-                $_ -like "ReShade/reshade_shaders/Shaders/*" -or
-                $_ -like "ReShade/reshade_shaders/Textures/*"
-            }
-    )
-    $missingLiteEntries = @($expectedLiteEntries | Where-Object { -not $entrySet.Contains($_) })
-    if ($missingLiteEntries.Count -gt 0) {
-        throw "Portable ZIP is missing lite shader files, first: $($missingLiteEntries[0])"
-    }
-    $expectedLiteSet = [Collections.Generic.HashSet[string]]::new(
-        [string[]]$expectedLiteEntries,
-        [StringComparer]::OrdinalIgnoreCase
-    )
-    $extraLiteEntries = @($actualLiteEntries | Where-Object { -not $expectedLiteSet.Contains($_) })
-    if ($extraLiteEntries.Count -gt 0) {
-        throw "Portable ZIP contains shader files outside lite.zip, first: $($extraLiteEntries[0])"
-    }
-    if (-not ($actualLiteEntries | Where-Object { $_ -like "ReShade/reshade_shaders/Shaders/*" })) {
-        throw "Portable ZIP has no active lite Shaders directory content."
-    }
-    if (-not ($actualLiteEntries | Where-Object { $_ -like "ReShade/reshade_shaders/Textures/*" })) {
-        throw "Portable ZIP has no active lite Textures directory content."
+    foreach ($contentRoot in @(
+        "ReShade/Presets/",
+        "ReShade/reshade_shaders/"
+    )) {
+        $contentEntry = $portableEntries |
+            Where-Object { $_.StartsWith($contentRoot, [StringComparison]::OrdinalIgnoreCase) } |
+            Select-Object -First 1
+        if ($contentEntry) {
+            throw "Portable ZIP contains built-in runtime content: $contentEntry"
+        }
     }
     foreach ($forbiddenEntry in @(
         "shader-packs/full.zip",
