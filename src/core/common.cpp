@@ -892,6 +892,36 @@ std::wstring Translation::GetW(std::string_view key, std::wstring_view fallback)
 
 AppData::AppData(std::filesystem::path root) : root_(std::move(root)) {}
 
+std::filesystem::path DpiOverrideExecutable(const Json& data) {
+    for (const char* key : {"target_program", "launch_program", "game_dir"}) {
+        if (!data.contains(key) || !data[key].is_string()) continue;
+        const auto value = data[key].get<std::string>();
+        if (!value.empty()) return Utf8ToWide(value);
+    }
+    return {};
+}
+
+std::wstring UpdateDpiCompatibilityFlags(std::wstring_view current, bool enabled) {
+    std::wistringstream stream{std::wstring(current)};
+    std::vector<std::wstring> preserved;
+    std::wstring token;
+    while (stream >> token) {
+        const std::wstring normalized = ToLower(token);
+        if (normalized == L"highdpiaware" || normalized == L"dpiunaware" ||
+            normalized == L"dpiaware" || normalized == L"gdidpiscaling" ||
+            normalized == L"gdiscale" || token == L"~") {
+            continue;
+        }
+        preserved.push_back(std::move(token));
+    }
+
+    std::wstring updated;
+    if (enabled || !preserved.empty()) updated = L"~";
+    for (const auto& flag : preserved) updated += L" " + flag;
+    if (enabled) updated += L" DPIUNAWARE";
+    return updated;
+}
+
 std::filesystem::path AppData::launch_config_dir() const {
     return root_ / L"launch_config";
 }

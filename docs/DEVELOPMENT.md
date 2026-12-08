@@ -480,8 +480,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build_release.ps1
 预期产物：
 
 ```text
-dist\release\ReShade-Launcher-installer-v3.1.1.exe
-dist\release\ReShade-Launcher-portable-v3.1.1.zip
+dist\release\ReShade-Launcher-installer-v3.1.2.exe
+dist\release\ReShade-Launcher-portable-v3.1.2.zip
 ```
 
 `dist\release` 只应包含安装器和便携包，不应包含完整 Shader 源、用户配置或 Mods。
@@ -492,7 +492,7 @@ dist\release\ReShade-Launcher-portable-v3.1.1.zip
 
 ```powershell
 & 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' `
-  "/DMyAppVersion=3.1.1" `
+  "/DMyAppVersion=3.1.2" `
   .\packaging\ReShade-Launcher.iss
 ```
 
@@ -510,7 +510,7 @@ dist\release\ReShade-Launcher-portable-v3.1.1.zip
 
 ```powershell
 python .\tools\verify_online_release.py `
-  --tag v3.1.1 `
+  --tag v3.1.2 `
   --release-dir .\dist\release `
   --payload-version .\version.json `
   --full-descriptor .\shader-packs\full.json `
@@ -532,7 +532,7 @@ python .\tools\verify_online_release.py `
 完成打包后，可以只替换本机安装，不访问 GitHub、不上传任何 Release：
 
 ```powershell
-& '.\dist\release\ReShade-Launcher-installer-v3.1.1.exe' `
+& '.\dist\release\ReShade-Launcher-installer-v3.1.2.exe' `
   /VERYSILENT /SUPPRESSMSGBOXES /NORESTART `
   /DIR="D:\ReShade Launcher"
 ```
@@ -545,8 +545,8 @@ python .\tools\verify_online_release.py `
 
 ```powershell
 .\tools\publish_release.ps1 `
-  -Tag v3.1.1 `
-  -NotesFile .\docs\releases\v3.1.1.md
+  -Tag v3.1.2 `
+  -NotesFile .\docs\releases\v3.1.2.md
 ```
 
 脚本会读取 `GH_TOKEN`、`GITHUB_TOKEN` 或 Git 凭据，创建/复用 draft Release，上传资产，校验大小和 digest，再发布。

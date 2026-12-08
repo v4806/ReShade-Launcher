@@ -2,7 +2,7 @@
 
 #define MyAppName "ReShade Launcher"
 #ifndef MyAppVersion
-#define MyAppVersion "3.1.1"
+#define MyAppVersion "3.1.2"
 #endif
 #define MyAppURL "https://github.com/v4806/ReShade-Launcher/tree/main"
 #define MyAppExeName "ReShade Launcher Build.exe"

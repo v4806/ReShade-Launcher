@@ -28,8 +28,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build_release.ps1 -I
 
 ## 产物
 
-- `dist\release\ReShade-Launcher-installer-v3.1.1.exe`
-- `dist\release\ReShade-Launcher-portable-v3.1.1.zip`
+- `dist\release\ReShade-Launcher-installer-v3.1.2.exe`
+- `dist\release\ReShade-Launcher-portable-v3.1.2.zip`
 
 Release 只发布安装包和便携包。内置 Mod 加载器的按需下载包位于 `mod-loaders\`，完整着色器分片位于 `shader-packs\`，旧版兼容清单 `update_manifest.json` 位于仓库根目录；程序会从 `main` 分支源码地址按需下载这些资源。Inno Setup 脚本位于 `packaging\ReShade-Launcher.iss`。
 

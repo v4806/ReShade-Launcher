@@ -193,6 +193,21 @@ int wmain(int argc, wchar_t** argv) {
     }
   ]
 })");
+    const rs::Json dpi_config = {
+        {"launch_program", "D:/game/Launcher/Launcher.exe"},
+        {"target_program", "D:/game/Endfield/Endfield.exe"},
+        {"game_dir", "D:/game/Endfield/Endfield.exe"},
+    };
+    Check(rs::DpiOverrideExecutable(dpi_config).filename() == L"Endfield.exe",
+          "DPI override targets the injected process");
+    Check(rs::UpdateDpiCompatibilityFlags(
+              L"~ RUNASADMIN", true) ==
+              L"~ RUNASADMIN DPIUNAWARE",
+          "DPI override emits Windows system-scaling flags");
+    Check(rs::UpdateDpiCompatibilityFlags(
+              L"~ GDIDPISCALING DPIUNAWARE", false).empty(),
+          "DPI override removal clears system-scaling flags");
+
     rs::ConfigManager configs(app);
     const auto presets = rs::LoadGamePresets(temp / L"version.json");
     Check(presets.size() == 8, "all game presets are available");

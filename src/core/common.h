@@ -45,6 +45,9 @@ private:
     std::string language_ = "zh_CN";
 };
 
+std::filesystem::path DpiOverrideExecutable(const Json& data);
+std::wstring UpdateDpiCompatibilityFlags(std::wstring_view current, bool enabled);
+
 class AppData {
 public:
     explicit AppData(std::filesystem::path root);

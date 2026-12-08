@@ -473,11 +473,75 @@ std::wstring DpiLayerValueName(const std::filesystem::path& executable) {
     return value_name;
 }
 
+constexpr wchar_t kDpiIfeoBase[] =
+    L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File "
+    L"Execution Options";
+
+std::wstring DpiIfeoKeyName(const std::filesystem::path& executable) {
+    return std::wstring(kDpiIfeoBase) + L"\\" + executable.filename().wstring();
+}
+
+bool ReadDpiIfeoOverride(const std::filesystem::path& executable) {
+    if (executable.empty() || executable.filename().empty()) return false;
+    const std::wstring key_name = DpiIfeoKeyName(executable);
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, key_name.c_str(), 0,
+                      KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD value = 0;
+    DWORD size = sizeof(value);
+    const LSTATUS status = RegQueryValueExW(
+        key, L"dpiAwareness", nullptr, &type, reinterpret_cast<BYTE*>(&value),
+        &size);
+    RegCloseKey(key);
+    return status == ERROR_SUCCESS && type == REG_DWORD &&
+           size == sizeof(value) && value == 0;
+}
+
+std::wstring ApplyDpiIfeoOverride(const std::filesystem::path& executable,
+                                  bool enabled) {
+    if (executable.empty() || executable.filename().empty()) {
+        return L"DPI executable filename is empty";
+    }
+    const std::wstring key_name = DpiIfeoKeyName(executable);
+    if (enabled) {
+        HKEY key = nullptr;
+        const LSTATUS status = RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE, key_name.c_str(), 0, nullptr,
+            REG_OPTION_NON_VOLATILE, KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr,
+            &key, nullptr);
+        if (status != ERROR_SUCCESS) return FormatLastError(status);
+        const DWORD value = 0;
+        const LSTATUS set = RegSetValueExW(
+            key, L"dpiAwareness", 0, REG_DWORD,
+            reinterpret_cast<const BYTE*>(&value), sizeof(value));
+        RegCloseKey(key);
+        return set == ERROR_SUCCESS ? std::wstring() : FormatLastError(set);
+    }
+
+    HKEY key = nullptr;
+    const LSTATUS open = RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE, key_name.c_str(), 0,
+        KEY_SET_VALUE | KEY_WOW64_64KEY, &key);
+    if (open == ERROR_FILE_NOT_FOUND) return {};
+    if (open != ERROR_SUCCESS) return FormatLastError(open);
+    const LSTATUS removed = RegDeleteValueW(key, L"dpiAwareness");
+    RegCloseKey(key);
+    return removed == ERROR_SUCCESS || removed == ERROR_FILE_NOT_FOUND
+               ? std::wstring()
+               : FormatLastError(removed);
+}
+
 bool ReadDpiOverride(const std::filesystem::path& executable) {
     if (executable.empty()) {
         return false;
     }
     const std::wstring value_name = DpiLayerValueName(executable);
+    if (ReadDpiIfeoOverride(executable)) {
+        return true;
+    }
 
     constexpr wchar_t kLayersKey[] =
         L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers";
@@ -511,15 +575,19 @@ bool ReadDpiOverride(const std::filesystem::path& executable) {
     }
     const std::wstring normalized = ToLower(value);
     return normalized.find(L"highdpiaware") != std::wstring::npos ||
-           normalized.find(L"dpiunaware") != std::wstring::npos;
+           normalized.find(L"dpiunaware") != std::wstring::npos ||
+           normalized.find(L"gdidpiscaling") != std::wstring::npos;
 }
 
 void RefreshDpiSettings() {
-    SystemParametersInfoW(0x009F, 0, nullptr, 0);
+    DWORD_PTR result = 0;
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+                        reinterpret_cast<LPARAM>(L"AppCompat"),
+                        SMTO_ABORTIFHUNG, 1000, &result);
 }
 
 std::wstring ApplyDpiOverride(const std::filesystem::path& executable,
-                              bool enabled) {
+                              bool enabled, bool update_ifeo = true) {
     if (executable.empty()) {
         return L"DPI executable path is empty";
     }
@@ -555,23 +623,8 @@ std::wstring ApplyDpiOverride(const std::filesystem::path& executable,
         return FormatLastError(layer_status);
     }
 
-    std::wistringstream token_stream(current_flags);
-    std::vector<std::wstring> preserved;
-    std::wstring token;
-    while (token_stream >> token) {
-        const std::wstring normalized = ToLower(token);
-        if (normalized == L"highdpiaware" || normalized == L"dpiunaware" ||
-            token == L"~") {
-            continue;
-        }
-        preserved.push_back(token);
-    }
-    std::wstring updated_flags;
-    if (enabled || !preserved.empty()) updated_flags = L"~";
-    for (const auto& flag : preserved) {
-        updated_flags += L" " + flag;
-    }
-    if (enabled) updated_flags += L" DPIUNAWARE";
+    const std::wstring updated_flags =
+        UpdateDpiCompatibilityFlags(current_flags, enabled);
 
     if (updated_flags.empty() || updated_flags == L"~") {
         const LSTATUS removed = RegDeleteValueW(key, value_name.c_str());
@@ -590,6 +643,10 @@ std::wstring ApplyDpiOverride(const std::filesystem::path& executable,
         }
     }
     RegCloseKey(key);
+    if (update_ifeo) {
+        const std::wstring ifeo_error = ApplyDpiIfeoOverride(executable, enabled);
+        if (!ifeo_error.empty()) return ifeo_error;
+    }
     RefreshDpiSettings();
     return {};
 }
@@ -1495,12 +1552,9 @@ void CreateControls(ProfileDialogState& state) {
 }
 
 void RefreshDpiControls(ProfileDialogState& state) {
-    std::filesystem::path executable = GetControlText(state.launch);
-    if (executable.empty()) executable = GetControlText(state.target);
-    if (executable.empty()) {
-        executable = Utf8ToWide(
-            state.config.value("game_dir", std::string()));
-    }
+    std::filesystem::path executable = GetControlText(state.target);
+    if (executable.empty()) executable = GetControlText(state.launch);
+    if (executable.empty()) executable = DpiOverrideExecutable(state.config);
     std::wstring dpi_hint =
         Tr(*state.translation, "edit_config.dpi_exe_hint",
            L"Target EXE: {exe}");
@@ -1805,7 +1859,8 @@ INT_PTR CALLBACK ProfileDialogProc(HWND dialog, UINT message, WPARAM wparam,
                 }
                 return TRUE;
             }
-            if (reinterpret_cast<HWND>(lparam) == state->launch &&
+            if ((reinterpret_cast<HWND>(lparam) == state->target ||
+                 reinterpret_cast<HWND>(lparam) == state->launch) &&
                 HIWORD(wparam) == EN_KILLFOCUS) {
                 RefreshDpiControls(*state);
                 return TRUE;
@@ -2042,12 +2097,31 @@ INT_PTR CALLBACK ProfileDialogProc(HWND dialog, UINT message, WPARAM wparam,
                 }
                 const bool dpi_enabled =
                     SendMessageW(state->dpi, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                const bool previously_enabled =
+                    state->config.value("dpi_override", false);
                 config["dpi_override"] = dpi_enabled;
-                const auto dpi_error = ApplyDpiOverride(
-                    Utf8ToWide(config.value(
-                        "launch_program",
-                        config.value("game_dir", std::string()))),
-                    dpi_enabled);
+                std::filesystem::path dpi_executable =
+                    GetControlText(state->target);
+                if (dpi_executable.empty()) {
+                    dpi_executable = GetControlText(state->launch);
+                }
+                if (dpi_executable.empty()) {
+                    dpi_executable = DpiOverrideExecutable(config);
+                }
+                auto dpi_error = ApplyDpiOverride(dpi_executable, dpi_enabled);
+                if (dpi_error.empty() && previously_enabled) {
+                    const std::filesystem::path launch_executable =
+                        GetControlText(state->launch);
+                    if (!launch_executable.empty() &&
+                        ToLower(launch_executable.lexically_normal().wstring()) !=
+                            ToLower(dpi_executable.lexically_normal().wstring())) {
+                        // Older builds applied the layer flag to launch_program.
+                        // Remove that stale layer without touching a generic
+                        // Launcher.exe IFEO entry that may belong to another app.
+                        dpi_error =
+                            ApplyDpiOverride(launch_executable, false, false);
+                    }
+                }
                 if (!dpi_error.empty()) {
                     std::wstring warning = Tr(
                         *state->translation, "edit_config.dpi_error",
