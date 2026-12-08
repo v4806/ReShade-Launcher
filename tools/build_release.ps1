@@ -546,7 +546,11 @@ Invoke-Checked $python @(
     "--source",
     (Join-Path $root "ReShade"),
     "--out-dir",
-    $shaderBuildDir
+    $shaderBuildDir,
+    "--preset",
+    "focus.ini",
+    "--preset",
+    "focus2.ini"
 ) $root
 
 foreach ($shaderPackName in @("lite.zip", "full.zip")) {

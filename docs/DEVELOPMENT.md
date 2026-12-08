@@ -146,7 +146,7 @@ ReShade64.dll -> d3d11_path/内置加载器 -> dll_files 原顺序
 
 当前发布包预置 `focus.ini`、`focus2.ini` 和精简 `reshade_shaders` Shader/贴图文件；内置游戏补丁 Addon 也会随包提供。启动器提供：
 
-- lite 包：按 Presets 引用关系计算出的 Shader 和纹理依赖闭包。
+- lite 切换：每次从当前 `ReShade/Presets` 下的所有 `.ini` 读取活动 `Techniques`，动态计算并部署当前需要的 Shader 和纹理依赖闭包。
 - full 包：完整 Shader 和纹理集合。
 - `full.json`：完整包总大小、总哈希和分片信息。
 - `pack.json`：Shader ZIP 内每个文件的路径、大小和 SHA-256。
@@ -425,8 +425,12 @@ python .\tools\build_mod_loader_packs.py `
 ```powershell
 python .\tools\build_shader_packs.py `
   --source .\ReShade `
-  --out-dir .\build\release\shader-packs
+  --out-dir .\build\release\shader-packs `
+  --preset focus.ini `
+  --preset focus2.ini
 ```
+
+发布包内置的 `lite.zip` 仅作为干净安装的初始默认内容；运行时从完整模式切换到精简模式时不会解压这个固定 ZIP，而是重新扫描当前所有预设并生成动态精简目录。
 
 输出：
 
@@ -435,7 +439,7 @@ build\release\shader-packs\lite.zip
 build\release\shader-packs\full.zip
 ```
 
-Lite 包只包含 Preset 引用到的 Effect、Include 和纹理依赖；Full 包包含源目录中的全部 Shader 和纹理。
+构建发布包内的初始 `lite.zip` 时只扫描显式指定的预设，并只按其中活动的 `Techniques` 收集 Effect、Include 和纹理依赖；运行时的精简切换会改为扫描当前 `ReShade/Presets` 下全部预设。`TechniqueSorting` 和仅保存参数的 `[Effect.fx]` 段不计入依赖。Full 包包含源目录中的全部 Shader 和纹理。
 
 ### 8.3 生成完整 Shader 分片
 

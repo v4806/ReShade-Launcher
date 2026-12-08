@@ -755,6 +755,9 @@ int wmain(int argc, wchar_t** argv) {
 
     const auto shader_root = temp / L"ReShade" / L"reshade_shaders";
     const auto shared_shader = shader_root / L"Shaders" / L"Shared.fx";
+    const auto extra_shader = shader_root / L"Shaders" / L"Extra.fx";
+    const auto extra_header = shader_root / L"Shaders" / L"Shared.fxh";
+    const auto extra_texture = shader_root / L"Textures" / L"Extra.png";
     const auto full_only_shader =
         shader_root / L"Shaders" / L"FullOnly.fx";
     const auto full_only_texture =
@@ -762,9 +765,20 @@ int wmain(int argc, wchar_t** argv) {
     const auto custom_shader =
         shader_root / L"Shaders" / L"Custom.fx";
     rs::WriteUtf8Atomic(shared_shader, "lite-shared");
+    rs::WriteUtf8Atomic(extra_header, "// shared include");
+    rs::WriteUtf8Atomic(extra_shader,
+                        "#include \"Shared.fxh\"\r\n"
+                        "texture ExtraTex < source = \"Extra.png\"; >");
+    rs::WriteUtf8Atomic(extra_texture, "extra-texture");
     rs::WriteUtf8Atomic(full_only_shader, "full-only-shader");
     rs::WriteUtf8Atomic(full_only_texture, "full-only-texture");
     rs::WriteUtf8Atomic(custom_shader, "custom-shader");
+    const auto presets_root = temp / L"ReShade" / L"Presets";
+    rs::WriteUtf8Atomic(
+        presets_root / L"dynamic.ini",
+        "Techniques=Shared@Shared.fx,Extra@Extra.fx\r\n"
+        "TechniqueSorting=FullOnly@FullOnly.fx\r\n"
+        "[FullOnly.fx]\r\n");
     Check(rs::WriteUtf8Atomic(
               temp / L"custom_data" / L"shader_pack_manifest.json",
               lite_manifest.dump(2)),
@@ -805,9 +819,9 @@ int wmain(int argc, wchar_t** argv) {
           "lite switch preserves unknown custom shader files");
     Check(rs::ReadUtf8(shared_shader).value_or("") == "custom-shared",
           "lite switch preserves modified managed shader files");
-    Check(rs::FileExists(shader_root / L"Textures" /
-                         L"Unicode - 副本.png"),
-          "lite switch copies Unicode shader paths");
+    Check(rs::FileExists(extra_shader) && rs::FileExists(extra_header) &&
+              rs::FileExists(extra_texture),
+          "lite switch keeps dependencies used by all presets");
 
     rs::WriteUtf8Atomic(custom_shader, "custom-shader");
     Check(shader_packs.SetMode(rs::ShaderPackManager::Mode::Lite, false,
@@ -815,8 +829,8 @@ int wmain(int argc, wchar_t** argv) {
           "built-in-only lite switch succeeds");
     Check(!rs::FileExists(custom_shader),
           "built-in-only lite switch removes custom shader files");
-    Check(rs::ReadUtf8(shared_shader).value_or("") == "lite-shared",
-          "built-in-only lite switch deploys the selected pack version");
+    Check(rs::FileExists(extra_shader) && rs::FileExists(extra_texture),
+          "built-in-only lite switch still keeps all preset dependencies");
 
     const auto empty_runtime_root = temp / L"empty-runtime";
     rs::AppData empty_runtime_app(empty_runtime_root);

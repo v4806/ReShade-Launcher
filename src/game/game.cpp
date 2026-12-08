@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "game/shader_dependencies.h"
 #include "miniz.h"
 
 namespace rs {
@@ -3108,87 +3109,147 @@ bool ShaderPackManager::SetMode(Mode mode, bool keep_custom, std::string* error,
         if (error) *error = "Unknown shader mode";
         return false;
     }
-    const auto pack_path =
-        mode == Mode::Lite
-            ? app_.resource_path(L"shader-packs/lite.zip")
-            : FullShaderPackPath();
-    if (!FileExists(pack_path)) {
-        if (error) *error = mode == Mode::Full ? "Full shader pack is not downloaded"
-                                               : "Bundled lite shader pack is missing";
-        return false;
-    }
     const auto reshade = app_.reshade_dir();
     const auto active = reshade / L"reshade_shaders";
     const auto staging = reshade / L"reshade_shaders.stage";
     const auto rollback = reshade / L"reshade_shaders.rollback";
+    const auto presets_root = reshade / L"Presets";
     std::error_code ec;
     std::filesystem::remove_all(staging, ec);
     std::filesystem::create_directories(staging, ec);
 
-    mz_zip_archive archive{};
-    if (!mz_zip_reader_init_file(&archive, WideToUtf8(pack_path.wstring()).c_str(), 0)) {
-        if (error) *error = "Cannot open shader pack";
-        return false;
-    }
     Json pack_manifest;
-    const int manifest_index = mz_zip_reader_locate_file(&archive, "pack.json", nullptr, 0);
-    if (manifest_index >= 0) {
-        size_t manifest_size = 0;
-        void* manifest_data =
-            mz_zip_reader_extract_to_heap(&archive, static_cast<mz_uint>(manifest_index),
-                                          &manifest_size, 0);
-        if (manifest_data) {
-            try {
-                pack_manifest = Json::parse(std::string_view(
-                    static_cast<const char*>(manifest_data), manifest_size));
-            } catch (...) {
-                pack_manifest = Json::object();
+    if (mode == Mode::Lite) {
+        ShaderDependencyFiles dependencies;
+        std::string dependency_error;
+        if (!ResolvePresetShaderDependencies(presets_root, active, &dependencies,
+                                             &dependency_error)) {
+            std::filesystem::remove_all(staging, ec);
+            if (error) *error = dependency_error;
+            return false;
+        }
+        const auto total = dependencies.shader_files.size() +
+                           dependencies.texture_files.size();
+        size_t copied = 0;
+        auto copy_dependency = [&](const std::filesystem::path& source,
+                                   const std::filesystem::path& source_root,
+                                   const std::filesystem::path& target_root) {
+            std::error_code copy_error;
+            const auto relative = Utf8GenericRelative(source, source_root, copy_error);
+            if (copy_error || relative.empty()) {
+                if (error) {
+                    *error = "Cannot resolve shader dependency path: " +
+                             WideToUtf8(source.wstring());
+                }
+                return false;
             }
-            mz_free(manifest_data);
+            const auto target = staging / target_root / Utf8ToWide(relative);
+            std::filesystem::create_directories(target.parent_path(), copy_error);
+            if (copy_error) {
+                if (error) *error = "Cannot create shader dependency directory: " +
+                                     WideToUtf8(target.parent_path().wstring());
+                return false;
+            }
+            std::filesystem::copy_file(source, target,
+                                       std::filesystem::copy_options::overwrite_existing,
+                                       copy_error);
+            if (copy_error) {
+                if (error) {
+                    *error = "Cannot copy shader dependency: " +
+                             WideToUtf8(source.wstring()) + " (" +
+                             copy_error.message() + ")";
+                }
+                return false;
+            }
+            ++copied;
+            if (progress && total) progress(static_cast<int>(copied * 80 / total));
+            return true;
+        };
+        for (const auto& source : dependencies.shader_files) {
+            if (!copy_dependency(source, active / L"Shaders", L"Shaders")) return false;
         }
-    }
-    if (!pack_manifest.is_object() || !pack_manifest.contains("files")) {
+        for (const auto& source : dependencies.texture_files) {
+            if (!copy_dependency(source, active / L"Textures", L"Textures")) return false;
+        }
+        std::string manifest_error;
+        if (!BuildShaderPackManifestFromDirectory(staging, "lite", &pack_manifest,
+                                                  &manifest_error)) {
+            std::filesystem::remove_all(staging, ec);
+            if (error) *error = manifest_error;
+            return false;
+        }
+    } else {
+            const auto pack_path = FullShaderPackPath();
+            if (!FileExists(pack_path)) {
+                std::filesystem::remove_all(staging, ec);
+                if (error) *error = "Full shader pack is not downloaded";
+                return false;
+            }
+
+            mz_zip_archive archive{};
+        if (!mz_zip_reader_init_file(&archive, WideToUtf8(pack_path.wstring()).c_str(), 0)) {
+            if (error) *error = "Cannot open shader pack";
+            return false;
+        }
+        const int manifest_index = mz_zip_reader_locate_file(&archive, "pack.json", nullptr, 0);
+        if (manifest_index >= 0) {
+            size_t manifest_size = 0;
+            void* manifest_data =
+                mz_zip_reader_extract_to_heap(&archive, static_cast<mz_uint>(manifest_index),
+                                              &manifest_size, 0);
+            if (manifest_data) {
+                try {
+                    pack_manifest = Json::parse(std::string_view(
+                        static_cast<const char*>(manifest_data), manifest_size));
+                } catch (...) {
+                    pack_manifest = Json::object();
+                }
+                mz_free(manifest_data);
+            }
+        }
+        if (!pack_manifest.is_object() || !pack_manifest.contains("files")) {
+            mz_zip_reader_end(&archive);
+            if (error) *error = "Shader pack manifest is missing";
+            return false;
+        }
+        const mz_uint count = mz_zip_reader_get_num_files(&archive);
+        bool ok = true;
+        for (mz_uint index = 0; index < count; ++index) {
+            mz_zip_archive_file_stat stat{};
+            if (!mz_zip_reader_file_stat(&archive, index, &stat) || stat.m_is_directory) continue;
+            const std::string name = stat.m_filename;
+            if (name == "pack.json") continue;
+            if (name.empty() || name[0] == '/' || name.find('\\') != std::string::npos ||
+                name.find("..") != std::string::npos) {
+                ok = false;
+                break;
+            }
+            const auto target = staging / Utf8ToWide(name);
+            std::filesystem::create_directories(target.parent_path(), ec);
+            size_t size = 0;
+            void* data = mz_zip_reader_extract_to_heap(&archive, index, &size, 0);
+            if (!data) {
+                ok = false;
+                break;
+            }
+            std::ofstream output(target, std::ios::binary | std::ios::trunc);
+            output.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+            mz_free(data);
+            if (!output) {
+                ok = false;
+                break;
+            }
+            if (progress && count) {
+                progress(static_cast<int>((index + 1) * 80 / count));
+            }
+        }
         mz_zip_reader_end(&archive);
-        if (error) *error = "Shader pack manifest is missing";
-        return false;
-    }
-    const mz_uint count = mz_zip_reader_get_num_files(&archive);
-    bool ok = true;
-    for (mz_uint index = 0; index < count; ++index) {
-        mz_zip_archive_file_stat stat{};
-        if (!mz_zip_reader_file_stat(&archive, index, &stat) || stat.m_is_directory) continue;
-        const std::string name = stat.m_filename;
-        if (name == "pack.json") continue;
-        if (name.empty() || name[0] == '/' || name.find('\\') != std::string::npos ||
-            name.find("..") != std::string::npos) {
-            ok = false;
-            break;
+        if (!ok) {
+            std::filesystem::remove_all(staging, ec);
+            if (error) *error = "Shader pack extraction failed";
+            return false;
         }
-        const auto target = staging / Utf8ToWide(name);
-        std::filesystem::create_directories(target.parent_path(), ec);
-        size_t size = 0;
-        void* data = mz_zip_reader_extract_to_heap(&archive, index, &size, 0);
-        if (!data) {
-            ok = false;
-            break;
         }
-        std::ofstream output(target, std::ios::binary | std::ios::trunc);
-        output.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
-        mz_free(data);
-        if (!output) {
-            ok = false;
-            break;
-        }
-        if (progress && count) {
-            progress(static_cast<int>((index + 1) * 80 / count));
-        }
-    }
-    mz_zip_reader_end(&archive);
-    if (!ok) {
-        std::filesystem::remove_all(staging, ec);
-        if (error) *error = "Shader pack extraction failed";
-        return false;
-    }
 
     if (keep_custom && DirectoryExists(active)) {
         std::unordered_map<std::string, std::string> managed_hashes;

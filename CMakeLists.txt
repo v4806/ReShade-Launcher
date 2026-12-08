@@ -328,6 +328,7 @@ if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core_tests.cpp")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/core_tests.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/core/common.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/game/game.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/game/shader_dependencies.cpp"
     )
     target_include_directories(
         ReShadeLauncherCoreTests

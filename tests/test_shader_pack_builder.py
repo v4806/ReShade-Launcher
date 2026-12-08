@@ -10,6 +10,7 @@ from tools.build_shader_packs import (
     _safe_archive_path,
     _strip_comments,
     build_shader_packs,
+    extract_active_effect_references,
     extract_effect_references,
 )
 
@@ -154,6 +155,14 @@ def test_extract_effect_references_uses_values_and_sections(tmp_path):
     }
 
 
+def test_extract_active_effect_references_omits_inactive_entries(tmp_path):
+    source = _source_fixture(tmp_path)
+
+    references = extract_active_effect_references(source / "Presets")
+
+    assert references == {"A/Main.fx", "A/Ignored.fx"}
+
+
 def test_comment_stripping_preserves_only_active_include_syntax():
     shader = """
     // #include "line-comment.fxh"
@@ -190,22 +199,22 @@ def test_build_packs_resolves_relative_search_and_duplicate_names(tmp_path):
 
     assert "Shaders/A/Main.fx" in names
     assert "Shaders/A/Ignored.fx" in names
-    assert "Shaders/SectionOnly.fx" in names
     assert "Shaders/A/common.fxh" in names
     assert "Shaders/A/Child.fx" in names
     assert "Shaders/A/Grandchild.fxh" in names
     assert "Shaders/TextReference.fx" in names
     assert "Shaders/TextReference.fxh" in names
     assert "Shaders/Conditional.fx" in names
-    assert "Shaders/B/common.fxh" in names
-    assert "Shaders/B/Sorted.fx" in names
-    assert "Shaders/Nested/nested_only.fxh" in names
     assert "Shaders/search_only.fxh" in names
+    assert "Shaders/SectionOnly.fx" not in names
+    assert "Shaders/B/common.fxh" not in names
+    assert "Shaders/B/Sorted.fx" not in names
+    assert "Shaders/Nested/nested_only.fxh" not in names
     assert "Shaders/A/ignored.fxh" not in names
     assert "Shaders/A/also-ignored.fxh" not in names
     assert "Shaders/Unused.fx" not in names
     assert "Textures/A/local.png" in names
-    assert "Textures/B/local.png" in names
+    assert "Textures/B/local.png" not in names
     assert "Textures/macro.png" in names
     assert "Textures/header.png" in names
     assert "Textures/preset.png" in names
@@ -234,6 +243,24 @@ def test_build_packs_resolves_relative_search_and_duplicate_names(tmp_path):
     for entry in lite.manifest["files"]:
         assert entry["size"] > 0
         assert len(entry["sha256"]) == 64
+
+
+def test_build_packs_can_limit_lite_scan_to_selected_presets(tmp_path):
+    source = _source_fixture(tmp_path)
+    _write(
+        source / "Presets" / "other.ini",
+        "Techniques=Extra@Unused.fx\n",
+    )
+
+    lite, _ = build_shader_packs(
+        source,
+        tmp_path / "out",
+        preset_names=["one.ini"],
+    )
+
+    with zipfile.ZipFile(lite.zip_path) as archive:
+        names = set(archive.namelist())
+    assert "Shaders/Unused.fx" not in names
 
 
 def test_build_packs_does_not_modify_source_tree(tmp_path):

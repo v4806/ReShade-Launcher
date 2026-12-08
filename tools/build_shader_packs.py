@@ -261,12 +261,17 @@ def _extract_macro_definitions(
 
 def _extract_preprocessor_definitions(
     layout: SourceLayout,
+    preset_paths: Iterable[Path] | None = None,
 ) -> dict[str, set[str]]:
     macros: dict[str, set[str]] = {}
     config_files = list(layout.config_files)
-    config_files.extend(
-        sorted(layout.preset_dir.glob("*.ini"), key=lambda path: path.name.casefold())
-    )
+    if preset_paths is None:
+        preset_files = sorted(
+            layout.preset_dir.glob("*.ini"), key=lambda path: path.name.casefold()
+        )
+    else:
+        preset_files = list(preset_paths)
+    config_files.extend(preset_files)
     for config_path in config_files:
         for line in _logical_lines(_read_text(config_path)):
             stripped = line.lstrip()
@@ -477,6 +482,42 @@ def _configured_search_paths(
     return effect_paths, texture_paths
 
 
+def _select_preset_paths(
+    preset_dir: str | Path,
+    preset_names: Iterable[str] | None = None,
+) -> tuple[Path, ...]:
+    preset_path = Path(preset_dir)
+    paths = tuple(
+        sorted(preset_path.glob("*.ini"), key=lambda item: item.name.casefold())
+    )
+    if preset_names is None:
+        return paths
+
+    requested = [name.strip() for name in preset_names]
+    if not requested:
+        return ()
+
+    by_name = {item.name.casefold(): item for item in paths}
+    selected: list[Path] = []
+    missing: list[str] = []
+    seen: set[str] = set()
+    for name in requested:
+        if not re.fullmatch(r"[^\\/]+\.ini", name, re.IGNORECASE):
+            raise ShaderPackError(f"Invalid preset name: {name}")
+        key = name.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        item = by_name.get(key)
+        if item is None:
+            missing.append(name)
+            continue
+        selected.append(item)
+    if missing:
+        raise ShaderPackError(f"Preset not found: {', '.join(missing)}")
+    return tuple(selected)
+
+
 def discover_source_layout(source: str | Path) -> SourceLayout:
     source_path = Path(source).expanduser().resolve()
     preset_dir = source_path / "Presets"
@@ -538,21 +579,38 @@ def _unique_existing_dirs(paths: Iterable[Path]) -> list[Path]:
     return result
 
 
-def extract_effect_references(preset_dir: str | Path) -> set[str]:
-    """Extract effect paths from techniques and per-effect preset sections."""
+def extract_effect_references(
+    preset_dir: str | Path,
+    *,
+    preset_names: Iterable[str] | None = None,
+    include_technique_sorting: bool = True,
+    include_sections: bool = True,
+) -> set[str]:
+    """Extract effect paths from the requested preset files.
+
+    ``Techniques`` is the active technique list. ``TechniqueSorting`` only
+    controls ordering and per-effect sections only store settings, so both
+    are optional and excluded by the active-only helper below.
+    """
     preset_path = Path(preset_dir)
     references: set[str] = set()
-    for path in sorted(preset_path.glob("*.ini"), key=lambda item: item.name.casefold()):
+    for path in _select_preset_paths(preset_path, preset_names):
         for line in _logical_lines(_read_text(path)):
             stripped = line.lstrip()
             if stripped.startswith(("#", ";")):
                 continue
             section = re.fullmatch(r"\[([^\]]+\.fx)\]\s*", stripped, re.IGNORECASE)
             if section:
-                references.add(section.group(1).strip())
+                if include_sections:
+                    references.add(section.group(1).strip())
                 continue
             key, separator, value = stripped.partition("=")
-            if not separator or key.strip().casefold() not in ("techniques", "techniquesorting"):
+            if not separator:
+                continue
+            normalized_key = key.strip().casefold()
+            if normalized_key not in ("techniques", "techniquesorting"):
+                continue
+            if normalized_key == "techniquesorting" and not include_technique_sorting:
                 continue
             for item in _split_ini_list(value):
                 item = item.strip()
@@ -562,6 +620,20 @@ def extract_effect_references(preset_dir: str | Path) -> set[str]:
                 if effect_name.casefold().endswith(".fx"):
                     references.add(effect_name)
     return references
+
+
+def extract_active_effect_references(
+    preset_dir: str | Path,
+    *,
+    preset_names: Iterable[str] | None = None,
+) -> set[str]:
+    """Return effects enabled by ``Techniques`` only."""
+    return extract_effect_references(
+        preset_dir,
+        preset_names=preset_names,
+        include_technique_sorting=False,
+        include_sections=False,
+    )
 
 
 class _ShaderResolver:
@@ -949,6 +1021,7 @@ def build_shader_packs(
     *,
     lite_out: str | Path | None = None,
     full_out: str | Path | None = None,
+    preset_names: Iterable[str] | None = None,
 ) -> tuple[PackResult, PackResult]:
     """Build lite and full packs and return (lite, full)."""
     layout = discover_source_layout(source)
@@ -958,13 +1031,19 @@ def build_shader_packs(
     if lite_path == full_path:
         raise ShaderPackError("--lite-out and --full-out must be different files")
 
-    references = extract_effect_references(layout.preset_dir)
+    if preset_names is not None:
+        preset_names = tuple(preset_names)
+    preset_paths = _select_preset_paths(layout.preset_dir, preset_names)
+    references = extract_active_effect_references(
+        layout.preset_dir,
+        preset_names=preset_names,
+    )
     if not references:
-        raise ShaderPackError("No .fx references found in Techniques or TechniqueSorting")
+        raise ShaderPackError("No active .fx references found in Techniques")
 
     shader_resolver = _ShaderResolver(layout)
     texture_resolver = _TextureResolver(layout)
-    preprocessor_macros = _extract_preprocessor_definitions(layout)
+    preprocessor_macros = _extract_preprocessor_definitions(layout, preset_paths)
     lite_shaders = shader_resolver.collect_dependencies(
         references, preprocessor_macros
     )
@@ -990,6 +1069,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--lite-out", help="Explicit lite ZIP output path")
     parser.add_argument("--full-out", help="Explicit full ZIP output path")
+    parser.add_argument(
+        "--preset",
+        action="append",
+        dest="preset_names",
+        help="Preset filename to include in the lite dependency scan; repeat for multiple presets",
+    )
     return parser
 
 
@@ -1001,6 +1086,7 @@ def main(argv: list[str] | None = None) -> int:
             args.out_dir,
             lite_out=args.lite_out,
             full_out=args.full_out,
+            preset_names=args.preset_names,
         )
     except (OSError, ShaderPackError) as error:
         print(f"error: {error}", file=sys.stderr)
