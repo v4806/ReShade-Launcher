@@ -1164,50 +1164,81 @@ bool ProcessManager::TerminateTrees(const std::vector<DWORD>& pids) {
 struct WindowSearch {
     DWORD pid;
     HWND window;
+    LONGLONG area;
 };
+
+bool IsConsoleWindow(HWND window) {
+    wchar_t class_name[256]{};
+    if (!GetClassNameW(window, class_name, 256)) return false;
+    return _wcsicmp(class_name, L"ConsoleWindowClass") == 0 ||
+           _wcsicmp(class_name, L"CASCADIA_HOSTING_WINDOW_CLASS") == 0;
+}
 
 BOOL CALLBACK EnumWindowProc(HWND window, LPARAM param) {
     auto* search = reinterpret_cast<WindowSearch*>(param);
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
-    if (pid == search->pid && IsWindowVisible(window) && GetWindow(window, GW_OWNER) == nullptr) {
+    if (pid != search->pid || !IsWindowVisible(window) ||
+        GetWindow(window, GW_OWNER) != nullptr) {
+        return TRUE;
+    }
+    if (IsConsoleWindow(window)) return TRUE;
+
+    RECT rect{};
+    if (!GetWindowRect(window, &rect)) return TRUE;
+    const LONGLONG width = rect.right - rect.left;
+    const LONGLONG height = rect.bottom - rect.top;
+    if (width <= 0 || height <= 0) return TRUE;
+
+    const LONGLONG area = width * height;
+    if (area > search->area) {
         search->window = window;
-        return FALSE;
+        search->area = area;
     }
     return TRUE;
 }
 
 DWORD ProcessManager::FindMainWindowPid(DWORD pid) {
-    WindowSearch search{pid, nullptr};
+    WindowSearch search{pid, nullptr, 0};
     EnumWindows(EnumWindowProc, reinterpret_cast<LPARAM>(&search));
     return search.window ? pid : 0;
 }
 
 void ProcessManager::CenterWindowsForPid(DWORD pid, int duration_seconds,
                                          std::atomic_bool* stop) {
-    const auto end = std::chrono::steady_clock::now() +
-                     std::chrono::seconds(std::clamp(duration_seconds, 5, 120));
-    while (std::chrono::steady_clock::now() < end && !(stop && stop->load())) {
-        WindowSearch search{pid, nullptr};
+    const auto duration =
+        std::chrono::seconds(std::clamp(duration_seconds, 5, 120));
+    HWND target_window = nullptr;
+    std::optional<std::chrono::steady_clock::time_point> end;
+    while (!(stop && stop->load())) {
+        if (!IsProcessIdPresent(pid)) break;
+
+        WindowSearch search{pid, nullptr, 0};
         EnumWindows(EnumWindowProc, reinterpret_cast<LPARAM>(&search));
         if (search.window) {
             RECT rect{};
             if (GetWindowRect(search.window, &rect)) {
-                const RECT work = [] {
-                    MONITORINFO info{sizeof(info)};
-                    GetMonitorInfoW(MonitorFromWindow(GetForegroundWindow(),
-                                                       MONITOR_DEFAULTTOPRIMARY),
-                                    &info);
-                    return info.rcWork;
-                }();
-                const int width = rect.right - rect.left;
-                const int height = rect.bottom - rect.top;
-                const int x = work.left + (work.right - work.left - width) / 2;
-                const int y = work.top + (work.bottom - work.top - height) / 2;
-                SetWindowPos(search.window, nullptr, x, y, 0, 0,
-                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                if (search.window != target_window) {
+                    target_window = search.window;
+                    end = std::chrono::steady_clock::now() + duration;
+                }
+                MONITORINFO monitor_info{sizeof(monitor_info)};
+                const HMONITOR monitor =
+                    MonitorFromWindow(search.window, MONITOR_DEFAULTTONEAREST);
+                if (GetMonitorInfoW(monitor, &monitor_info)) {
+                    const RECT& bounds = monitor_info.rcMonitor;
+                    const int width = rect.right - rect.left;
+                    const int height = rect.bottom - rect.top;
+                    const int x =
+                        bounds.left + (bounds.right - bounds.left - width) / 2;
+                    const int y =
+                        bounds.top + (bounds.bottom - bounds.top - height) / 2;
+                    SetWindowPos(search.window, nullptr, x, y, 0, 0,
+                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
             }
         }
+        if (end && std::chrono::steady_clock::now() >= *end) break;
         Sleep(500);
     }
 }

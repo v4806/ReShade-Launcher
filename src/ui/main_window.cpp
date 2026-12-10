@@ -2540,8 +2540,7 @@ void MainWindow::RefreshProfiles(bool preserve_selection) {
     const auto presets = configs_.GamePresets();
     bool repaired_display_names = false;
     for (auto& profile : profiles_) {
-        if (profile.mode == "xxmi" ||
-            profile.display_name != profile.config_name) {
+        if (profile.display_name != profile.config_name) {
             continue;
         }
         const auto filename = profile.game_exe.filename().wstring();

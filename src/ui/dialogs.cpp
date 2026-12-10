@@ -55,6 +55,7 @@ constexpr int kIconPreview = 1110;
 constexpr int kHelpTextMarginDip = 22;
 constexpr UINT_PTR kProfileCheckboxSubclass = 1;
 constexpr UINT_PTR kHoverTrackingSubclass = 9001;
+constexpr UINT_PTR kDllListWheelSubclass = 9002;
 constexpr wchar_t kHoverProperty[] = L"ReShadeLauncher.Hovered";
 
 COLORREF ColorBackground() { return RGB(8, 13, 26); }
@@ -450,6 +451,26 @@ LRESULT CALLBACK HoverTrackingProc(HWND control, UINT message, WPARAM wparam,
 
 void EnableHoverTracking(HWND control) {
     SetWindowSubclass(control, HoverTrackingProc, kHoverTrackingSubclass, 0);
+}
+
+LRESULT CALLBACK DllListWheelProc(HWND control, UINT message, WPARAM wparam,
+                                  LPARAM lparam, UINT_PTR subclass_id,
+                                  DWORD_PTR) {
+    if (message == WM_MOUSEWHEEL) {
+        SCROLLINFO info{};
+        info.cbSize = sizeof(info);
+        info.fMask = SIF_RANGE | SIF_PAGE;
+        const bool scrollable =
+            GetScrollInfo(control, SB_VERT, &info) && info.nPage > 0 &&
+            info.nMax - info.nMin + 1 > static_cast<LONG>(info.nPage);
+        if (!scrollable) {
+            SendMessageW(GetParent(control), WM_MOUSEWHEEL, wparam, lparam);
+            return 0;
+        }
+    } else if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(control, DllListWheelProc, subclass_id);
+    }
+    return DefSubclassProc(control, message, wparam, lparam);
 }
 
 void ClearWindowTheme(HWND control) {
@@ -1483,6 +1504,7 @@ void CreateControls(ProfileDialogState& state) {
             LBS_NOINTEGRALHEIGHT,
         0);
     ApplyDarkTheme(state.dlls);
+    SetWindowSubclass(state.dlls, DllListWheelProc, kDllListWheelSubclass, 0);
     const std::wstring add_dll_text =
         Tr(translation, "cxx.edit_config.add",
            Tr(translation, "edit_config.add_dll", L"添加 DLL"));
@@ -1673,6 +1695,14 @@ INT_PTR CALLBACK ProfileDialogProc(HWND dialog, UINT message, WPARAM wparam,
     if (!state) return FALSE;
 
     switch (message) {
+        case WM_ACTIVATEAPP:
+            if (wparam) {
+                SetForegroundWindow(dialog);
+                SetActiveWindow(dialog);
+                SetFocus(dialog);
+                return TRUE;
+            }
+            break;
         case WM_PAINT:
             PaintDialog(*state);
             return TRUE;
